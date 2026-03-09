@@ -3,6 +3,7 @@
 ## Scope
 
 This project is a dual-use autonomy/memory system. Contributions are welcome, but we keep safety and observability first.
+See `docs/REPO_CONTENT_POLICY.md` for public-vs-internal content boundaries.
 
 ## Quick Start for Contributors
 
@@ -16,8 +17,17 @@ cd vibeship-spark-intelligence
 2. Create a branch:
 
 ```bash
-git checkout -b your-change
+git checkout -b <type>/<short-change-name>
 ```
+
+Allowed branch prefixes:
+- `feat/`
+- `fix/`
+- `docs/`
+Examples:
+- `feat/contextual-dedupe-hardening`
+- `fix/advisory-scope-fallback`
+- `docs/repo-hygiene-policy`
 
 3. Install dependencies:
 
@@ -42,6 +52,33 @@ python -m pip install -e .[dev]
 2. Keep changes scoped to one clear outcome.
 3. Include what changed and how to verify it.
 4. Note safety impact in the description (if relevant).
+
+## Repository Operating Model
+
+- Use `vibeship-spark-intelligence` as the primary active local root.
+- Keep `main` clean and synced with `origin/main`.
+- Keep open PRs per stream at `<= 5`; park extra work as local branches.
+  A stream is a focused work lane (for example: advisory, observability, integrations, docs).
+- Delete merged branches promptly.
+- Use weekly hygiene: `git fetch --prune`, prune merged branches, remove stale worktrees.
+
+Reference: `REPO_HYGIENE.md`.
+
+## Public PR Scope
+
+Public PRs should only contain runtime/product behavior and user-relevant docs.
+
+Do include:
+- Runtime library code under `lib/`
+- Required tests for changed runtime behavior
+- User-facing docs and setup/usage docs
+
+Do not include:
+- Internal scorecards, self-interrogation loops, or operator-only planning docs
+- Team-only operational scripts for branch governance or private observability workflows
+- Generated daily reports, local snapshots, or canary scratch artifacts
+
+If a change is useful for internal operations but not for public users, keep it in a private ops repo (or private fork) rather than this public PR.
 
 ## Development guardrails
 

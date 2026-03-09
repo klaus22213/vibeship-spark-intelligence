@@ -7,6 +7,7 @@ Usage:
     from lib.llm import ask_claude
     result = ask_claude("Summarize these patterns into actionable advice: ...")
 """
+# ruff: noqa: S603,S607
 
 from __future__ import annotations
 
@@ -119,21 +120,18 @@ def _call_claude_windows(
         response_file.unlink()
 
     # Build the start command
-    ps_args = f'-PromptFile "{prompt_file}" -ResponseFile "{response_file}"'
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass"]
+    cmd.extend(["-File", str(bridge_script)])
+    cmd.extend(["-PromptFile", str(prompt_file), "-ResponseFile", str(response_file)])
     if system_prompt:
         sys_file = spark_dir / "llm_system.txt"
         sys_file.write_text(system_prompt, encoding="utf-8")
-        ps_args += f' -SystemFile "{sys_file}"'
-
-    cmd = (
-        f'start /wait /min powershell -NoProfile -ExecutionPolicy Bypass '
-        f'-File "{bridge_script}" {ps_args}'
-    )
+        cmd.extend(["-SystemFile", str(sys_file)])
 
     try:
         result = subprocess.run(
             cmd,
-            shell=True,
+            shell=False,
             timeout=timeout_s,
             capture_output=True,
             text=True,
@@ -263,6 +261,8 @@ def synthesize_advisory(
         if "Project: " in project_ctx:
             project_name = project_ctx.split("Project: ")[1].split(" (")[0]
 
+    project_context = f"PROJECT CONTEXT:\n{project_ctx}" if project_ctx else ""
+    additional_context = f"ADDITIONAL CONTEXT: {context}" if context else ""
     prompt = f"""You are Spark Intelligence, observing a live coding session on {project_name}.
 
 SYSTEM INVENTORY (what actually exists — do NOT reference anything outside this list):
@@ -277,8 +277,8 @@ WHAT'S HAPPENING NOW (patterns from this session):
 LEARNED INSIGHTS (from past sessions):
 {insight_text}
 
-{f"PROJECT CONTEXT:\n{project_ctx}" if project_ctx else ""}
-{f"ADDITIONAL CONTEXT: {context}" if context else ""}
+{project_context}
+{additional_context}
 
 CRITICAL RULES:
 - ONLY recommend things supported by the data above. If the patterns show file edits, talk about those files. If they show errors, address those errors.
@@ -323,8 +323,18 @@ def _strip_json_fence(text: str) -> str:
     return t
 
 
+def _resolve_eidos_provider() -> str:
+    """Resolve EIDOS LLM provider from config-authority."""
+    try:
+        from lib.config_authority import resolve_section, env_str
+        cfg = resolve_section("eidos", env_overrides={"llm_provider": env_str("SPARK_EIDOS_PROVIDER")}).data
+        return str(cfg.get("llm_provider", "minimax")).strip().lower()
+    except Exception:
+        return (os.getenv("SPARK_EIDOS_PROVIDER") or "minimax").strip().lower()
+
+
 def _ask_distillation_model(prompt: str, *, timeout_s: int = 45) -> Optional[str]:
-    preferred = (os.getenv("SPARK_EIDOS_PROVIDER") or "minimax").strip().lower()
+    preferred = _resolve_eidos_provider()
 
     # Try provider chain first (MiniMax-preferred for structured distillation).
     try:
@@ -449,7 +459,7 @@ def _normalize_distillation_payload(raw: str) -> Optional[Dict[str, Any]]:
         "schema": "spark.eidos.v1",
         "insights": final[:3],
         "meta": {
-            "provider": (os.getenv("SPARK_EIDOS_PROVIDER") or "minimax").strip().lower(),
+            "provider": _resolve_eidos_provider(),
             "count": len(final[:3]),
         },
     }
@@ -469,12 +479,13 @@ def distill_eidos(
 
     obs_text = "\n".join(f"- {o}" for o in raw_observations[:24])
 
+    current_self_mode = f"CURRENT SELF-MODEL:\n{current_eidos[:700]}" if current_eidos else ""
     prompt = f"""You are distilling Spark behavior observations into a structured advisory-ready format.
 
 OBSERVATIONS:
 {obs_text}
 
-{f"CURRENT SELF-MODEL:\n{current_eidos[:700]}" if current_eidos else ""}
+{current_self_mode}
 
 Return ONLY valid JSON with this exact shape:
 {{

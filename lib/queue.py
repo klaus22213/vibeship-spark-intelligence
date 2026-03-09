@@ -14,23 +14,25 @@ import json
 import os
 import time
 import hashlib
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from enum import Enum
 from dataclasses import dataclass, asdict
 
+from lib.config_authority import env_int, resolve_section
 from lib.diagnostics import log_debug
 
 # ============= Configuration =============
 QUEUE_DIR = Path.home() / ".spark" / "queue"
 EVENTS_FILE = QUEUE_DIR / "events.jsonl"
-MAX_EVENTS = int(os.environ.get("SPARK_QUEUE_MAX_EVENTS", "10000"))  # Rotate after this many events
-MAX_QUEUE_BYTES = int(os.environ.get("SPARK_QUEUE_MAX_BYTES", "10485760"))  # 10 MB
+MAX_EVENTS = 10000  # Rotate after this many events
+MAX_QUEUE_BYTES = 10 * 1024 * 1024  # 10 MB
 LOCK_FILE = QUEUE_DIR / ".queue.lock"
 OVERFLOW_FILE = QUEUE_DIR / "events.overflow.jsonl"
 QUEUE_STATE_FILE = QUEUE_DIR / "state.json"
-QUEUE_COMPACT_HEAD_BYTES = int(os.environ.get("SPARK_QUEUE_COMPACT_HEAD_BYTES", str(5 * 1024 * 1024)))
+QUEUE_COMPACT_HEAD_BYTES = 5 * 1024 * 1024
 TUNEABLES_FILE = Path.home() / ".spark" / "tuneables.json"
 
 # Read the tail in chunks to avoid loading large files into memory.
@@ -45,21 +47,23 @@ _COUNT_CACHE_TTL_S: float = 1.0
 
 
 def _load_queue_config() -> Dict[str, Any]:
-    try:
-        if TUNEABLES_FILE.exists():
-            # Accept UTF-8 with BOM (common on Windows).
-            data = json.loads(TUNEABLES_FILE.read_text(encoding="utf-8-sig"))
-            if isinstance(data, dict):
-                cfg = data.get("queue") or {}
-                if isinstance(cfg, dict):
-                    return cfg
-    except Exception:
-        pass
-    return {}
+    resolved = resolve_section(
+        "queue",
+        runtime_path=TUNEABLES_FILE,
+        env_overrides={
+            "max_events": env_int("SPARK_QUEUE_MAX_EVENTS", lo=100, hi=1_000_000),
+            "max_queue_bytes": env_int("SPARK_QUEUE_MAX_BYTES", lo=1_048_576, hi=1_073_741_824),
+            "compact_head_bytes": env_int("SPARK_QUEUE_COMPACT_HEAD_BYTES", lo=1_048_576, hi=134_217_728),
+            "tail_chunk_bytes": env_int("SPARK_QUEUE_TAIL_CHUNK_BYTES", lo=4096, hi=4 * 1024 * 1024),
+        },
+    )
+    return resolved.data if isinstance(resolved.data, dict) else {}
 
 
 def _apply_queue_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
     global MAX_EVENTS
+    global MAX_QUEUE_BYTES
+    global QUEUE_COMPACT_HEAD_BYTES
     global TAIL_CHUNK_BYTES
 
     applied: List[str] = []
@@ -73,6 +77,22 @@ def _apply_queue_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
             applied.append("max_events")
         except Exception:
             warnings.append("invalid_max_events")
+
+    if "max_queue_bytes" in cfg:
+        try:
+            MAX_QUEUE_BYTES = max(1_048_576, min(1_073_741_824, int(cfg.get("max_queue_bytes") or 1_048_576)))
+            applied.append("max_queue_bytes")
+        except Exception:
+            warnings.append("invalid_max_queue_bytes")
+
+    if "compact_head_bytes" in cfg:
+        try:
+            QUEUE_COMPACT_HEAD_BYTES = max(
+                1_048_576, min(134_217_728, int(cfg.get("compact_head_bytes") or 1_048_576))
+            )
+            applied.append("compact_head_bytes")
+        except Exception:
+            warnings.append("invalid_compact_head_bytes")
 
     if "tail_chunk_bytes" in cfg:
         try:
@@ -88,9 +108,15 @@ def apply_queue_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
     return _apply_queue_config(cfg)
 
 
+def _reload_queue_config(_cfg: Dict[str, Any]) -> None:
+    _apply_queue_config(_load_queue_config())
+
+
 def get_queue_config() -> Dict[str, Any]:
     return {
         "max_events": int(MAX_EVENTS),
+        "max_queue_bytes": int(MAX_QUEUE_BYTES),
+        "compact_head_bytes": int(QUEUE_COMPACT_HEAD_BYTES),
         "tail_chunk_bytes": int(TAIL_CHUNK_BYTES),
     }
 
@@ -99,7 +125,7 @@ _apply_queue_config(_load_queue_config())
 
 try:
     from lib.tuneables_reload import register_reload as _queue_register
-    _queue_register("queue", apply_queue_config, label="queue.apply_config")
+    _queue_register("queue", _reload_queue_config, label="queue.apply_config")
 except ImportError:
     pass
 
@@ -193,17 +219,67 @@ def _iter_active_lines(path: Path) -> List[str]:
     return list(_iter_active_lines_iter(path) or [])
 
 
+def _overflow_lock_path() -> Path:
+    return OVERFLOW_FILE.with_suffix(OVERFLOW_FILE.suffix + ".lock")
+
+
+def _overflow_shard_path() -> Path:
+    return OVERFLOW_FILE.with_name(
+        f"{OVERFLOW_FILE.stem}.{os.getpid()}.{threading.get_ident()}{OVERFLOW_FILE.suffix}"
+    )
+
+
+def _overflow_sidecar_files() -> List[Path]:
+    out: List[Path] = []
+    if OVERFLOW_FILE.exists():
+        out.append(OVERFLOW_FILE)
+    pattern = f"{OVERFLOW_FILE.stem}.*{OVERFLOW_FILE.suffix}"
+    try:
+        for path in sorted(OVERFLOW_FILE.parent.glob(pattern)):
+            if path == OVERFLOW_FILE:
+                continue
+            out.append(path)
+    except Exception:
+        pass
+    return out
+
+
+def _append_overflow_shard(line: str) -> bool:
+    try:
+        shard_path = _overflow_shard_path()
+        with open(shard_path, "a", encoding="utf-8") as f:
+            f.write(line)
+        return True
+    except Exception as e:
+        log_debug("queue", "overflow shard write failed", e)
+        return False
+
+
 def _merge_overflow_locked() -> None:
     """Merge overflow sidecar into main queue (requires queue lock held)."""
-    if not OVERFLOW_FILE.exists():
+    overflow_files = _overflow_sidecar_files()
+    if not overflow_files:
         return
+    merged_any = False
     try:
-        overflow_data = OVERFLOW_FILE.read_text(encoding="utf-8")
-        if overflow_data.strip():
-            with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-                f.write(overflow_data)
-        OVERFLOW_FILE.unlink()
-        _invalidate_count_cache()
+        with open(EVENTS_FILE, "a", encoding="utf-8") as out:
+            for overflow_path in overflow_files:
+                if not overflow_path.exists():
+                    continue
+                try:
+                    overflow_data = overflow_path.read_text(encoding="utf-8")
+                except Exception as e:
+                    log_debug("queue", f"overflow read failed ({overflow_path})", e)
+                    continue
+                if overflow_data.strip():
+                    out.write(overflow_data)
+                    merged_any = True
+                try:
+                    overflow_path.unlink()
+                except Exception as e:
+                    log_debug("queue", f"overflow unlink failed ({overflow_path})", e)
+        if merged_any:
+            _invalidate_count_cache()
     except Exception as e:
         log_debug("queue", "overflow merge failed", e)
 
@@ -296,8 +372,18 @@ def quick_capture(event_type: EventType, session_id: str, data: Dict[str, Any],
             else:
                 # Lock busy (consumer/rotator active) -- write to overflow
                 # sidecar so no events are lost. Merged on next consume.
-                with open(OVERFLOW_FILE, "a") as f:
-                    f.write(line)
+                overflow_lock_file = _overflow_lock_path()
+                overflow_lock = _queue_lock(timeout_s=0.5, lock_file=overflow_lock_file)
+                with overflow_lock:
+                    if not overflow_lock.acquired:
+                        # Last-resort fallback: shard sidecar by pid/thread to
+                        # avoid cross-thread lock contention drops.
+                        if _append_overflow_shard(line):
+                            return True
+                        log_debug("queue", "overflow lock busy and shard write failed; dropping event")
+                        return False
+                    with open(OVERFLOW_FILE, "a", encoding="utf-8") as f:
+                        f.write(line)
 
         # Best-effort rotation so the queue doesn't grow unbounded.
         rotate_if_needed()
@@ -415,8 +501,12 @@ def clear_events() -> int:
         with _queue_lock():
             if EVENTS_FILE.exists():
                 EVENTS_FILE.unlink()
-            if OVERFLOW_FILE.exists():
-                OVERFLOW_FILE.unlink()
+            for overflow_path in _overflow_sidecar_files():
+                if overflow_path.exists():
+                    overflow_path.unlink()
+            overflow_lock = _overflow_lock_path()
+            if overflow_lock.exists():
+                overflow_lock.unlink()
             _set_queue_head_bytes(0)
             _invalidate_count_cache()
     
@@ -490,16 +580,14 @@ def rotate_if_needed() -> bool:
 
 
 def consume_processed(up_to_offset: int) -> int:
-    """Remove events that have been processed (up to offset line number).
+    """Advance the queue head by up to N active events.
 
-    This is the key mechanism that keeps the queue from growing forever.
-    After the bridge worker processes events 0..N, it calls
-    ``consume_processed(N)`` to strip those lines from the file.
+    The queue is consumed by moving a persisted head-byte cursor in
+    ``QUEUE_STATE_FILE`` rather than rewriting the queue file on each call.
+    Periodic compaction rewrites the file only when the consumed head grows
+    large enough to justify reclaiming disk space.
 
-    Uses atomic temp-file + rename to avoid race conditions with
-    concurrent writers (the observe hook appends events while we consume).
-
-    Returns the number of events removed.
+    Returns the number of events consumed from the active head.
     """
     if up_to_offset <= 0 or not EVENTS_FILE.exists():
         return 0
@@ -678,17 +766,18 @@ def _tail_lines(path: Path, count: int, start_offset_bytes: int = 0) -> List[str
 class _queue_lock:
     """Best-effort lock using an exclusive lock file."""
 
-    def __init__(self, timeout_s: float = 0.5):
+    def __init__(self, timeout_s: float = 0.5, lock_file: Optional[Path] = None):
         self.timeout_s = timeout_s
+        self.lock_file = lock_file or LOCK_FILE
         self.fd = None
         self.acquired = False
 
     def __enter__(self):
-        QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         start = time.time()
         while True:
             try:
-                self.fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                self.fd = os.open(str(self.lock_file), os.O_CREAT | os.O_EXCL | os.O_RDWR)
                 self.acquired = True
                 return self
             except FileExistsError:
@@ -705,8 +794,8 @@ class _queue_lock:
                 os.close(self.fd)
                 self.fd = None
             # Only delete the lock file if WE acquired it.
-            if self.acquired and LOCK_FILE.exists():
-                LOCK_FILE.unlink()
+            if self.acquired and self.lock_file.exists():
+                self.lock_file.unlink()
         except Exception as e:
             log_debug("queue", "lock release failed", e)
         self.acquired = False

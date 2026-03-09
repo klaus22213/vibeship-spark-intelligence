@@ -1,28 +1,68 @@
 # Getting Started (5 Minutes)
 
-If you are new: follow this page first. For the full map, see `docs/DOCS_INDEX.md`.
+If you are new: follow this page first.
+For the full canonical onboarding path, see `docs/SPARK_ONBOARDING_COMPLETE.md`.
+For the full map, see `docs/DOCS_INDEX.md`.
+Command style: this guide uses explicit interpreter commands (`python -m spark.cli ...`) for portability.
 
 ## 0) Prereqs
 
-- Python 3.10+
+- Python 3.10+ (Windows one-command bootstrap auto-installs latest Python 3 via `winget` when missing)
 - `pip`
+- Git
+- Windows one-command path: PowerShell
+- Mac/Linux one-command path: `curl` + `bash`
 
 ## 1) Install
 
-### Option A: Installer (Recommended)
+### Option A: Windows One Command (Repo + venv + install + up + health)
+
+```powershell
+irm https://raw.githubusercontent.com/vibeforge1111/vibeship-spark-intelligence/main/install.ps1 | iex
+```
+
+Optional re-check (from repo root):
+
+```powershell
+.\.venv\Scripts\python -m spark.cli up
+.\.venv\Scripts\python -m spark.cli health
+```
+
+### Option B: Mac/Linux One Command (Repo + venv + install + up)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vibeforge1111/vibeship-spark-intelligence/main/install.sh | bash
+```
+
+Then run a ready check (from repo root):
+
+```bash
+./.venv/bin/python -m spark.cli up
+./.venv/bin/python -m spark.cli health
+```
+
+### Option C: Installer (Recommended for full OpenClaw stack)
 
 - Windows: clone `spark-openclaw-installer` and run `install.ps1`
 - Mac/Linux: clone `spark-openclaw-installer` and run `install.sh`
 
 See `README.md` for the exact commands.
 
-### Option B: Manual (Repo)
+### Option D: Manual (Repo)
 
 ```bash
 cd /path/to/vibeship-spark-intelligence
 python3 -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+# Mac/Linux:
+source .venv/bin/activate
 python -m pip install -e .[services]
+```
+
+```powershell
+# Windows (no activate needed):
+cd C:\path\to\vibeship-spark-intelligence
+py -3 -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[services]"
 ```
 
 If you see `externally-managed-environment`, use the virtualenv block above and
@@ -36,10 +76,15 @@ re-run installation inside it.
 start_spark.bat
 ```
 
+```powershell
+# Equivalent without PATH assumptions:
+.\.venv\Scripts\python -m spark.cli up
+```
+
 ### Mac/Linux (repo)
 
 ```bash
-python3 -m spark.cli up
+python -m spark.cli up
 # or: spark up
 ```
 
@@ -47,7 +92,7 @@ python3 -m spark.cli up
 
 CLI:
 ```bash
-python3 -m spark.cli health
+python -m spark.cli health
 ```
 
 HTTP:
@@ -55,11 +100,12 @@ HTTP:
 - sparkd status: `http://127.0.0.1:8787/status` (JSON)
 - Mind (if enabled): `http://127.0.0.1:8080/health`
 
-## 4) Open Dashboards
+## 4) Observability
 
-- Spark Pulse (primary): `http://localhost:8765`
+- Spark Pulse (web dashboard): `http://localhost:8765`
+- Obsidian Observatory: `python scripts/generate_observatory.py --force`
 
-See `DASHBOARD_PLAYBOOK.md` for all ports and endpoints.
+See `docs/OBSIDIAN_OBSERVATORY_GUIDE.md` for full observatory setup.
 
 ## 5) Connect Your Coding Agent
 
@@ -70,6 +116,11 @@ If you use Claude Code or Cursor:
 The goal is simple:
 - Spark writes learnings to context files.
 - Your agent reads them and adapts.
+
+Next after setup:
+- Daily runtime operations and CLI workflow: `docs/QUICKSTART.md`
+- Configure behavior (thresholds, timing, gates): `docs/QUICKSTART.md#configuring-tuneables`
+- Full config reference (317 keys, 37 sections): `docs/TUNEABLES_REFERENCE.md`
 
 ## Troubleshooting (Fast)
 

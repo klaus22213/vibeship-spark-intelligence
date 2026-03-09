@@ -1,9 +1,19 @@
 # Program Status
 
-Updated: 2026-02-12
+Updated: 2026-02-26
 Navigation hub: `docs/GLOSSARY.md`
 
 This file consolidates status from older roadmap and integration plan docs.
+
+## Recent 24h shipped updates (2026-02-26)
+
+- Advisory dedupe now supports contextual scope mode (`global_dedupe_scope=contextual`) with rejection telemetry flush improvements.
+- Codex hook bridge is available in shadow-first rollout mode, with optional observe forwarding into `hooks/observe.py`.
+- Codex rollout observability is available via `scripts/codex_hooks_observatory.py` and the `codex_hooks` observatory page.
+- Runtime LLM preference operations now have a dedicated setup CLI (`scripts/intelligence_llm_setup.py`).
+- EIDOS curriculum build/export path is available via `scripts/build_eidos_curriculum.py` with Observatory integration/test coverage.
+- Memory quality guardrails were tightened across capture/retrieval, and scheduler integration added a dedicated memory observatory toggle.
+- CI/security workflow stack and GitHub Actions versions were refreshed across main workflows.
 
 ## Current State
 
@@ -23,7 +33,7 @@ This file consolidates status from older roadmap and integration plan docs.
 - Pipeline queue consumption now skips when pattern detection fails in the same cycle.
 - Promoter now supports stale-promotion demotion (unpromote + doc cleanup).
 - Service startup now checks readiness and can report `started_unhealthy` when process is up but not healthy.
-- `sparkd` now enforces token auth on all mutating `POST` endpoints when `SPARKD_TOKEN` is set.
+- `sparkd` now enforces token auth on all mutating `POST` endpoints by default (token from `SPARKD_TOKEN` or `~/.spark/sparkd.token`).
 - `sparkd` now applies per-IP rate limiting and bounded invalid-event quarantine retention.
 - Meta-Ralph dashboard now binds locally (`127.0.0.1`) by default.
 - Advisor effectiveness counters now enforce invariants (`helpful <= followed <= total`) with deduped outcome counting.

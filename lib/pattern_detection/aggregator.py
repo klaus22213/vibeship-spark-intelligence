@@ -458,10 +458,11 @@ class PatternAggregator:
                 except Exception:
                     pass
 
-            # Create insight with importance metadata
-            insight = learner.add_insight(
+            # Create insight through unified validation
+            from lib.validate_and_store import validate_and_store_insight
+            insight = validate_and_store_insight(
+                text=pattern.suggested_insight,
                 category=category,
-                insight=pattern.suggested_insight,
                 context=f"Detected from {pattern.pattern_type.value} pattern (importance: {importance.tier.value})",
                 confidence=effective_confidence,
                 source="pattern_aggregator",
@@ -496,17 +497,18 @@ class PatternAggregator:
             except Exception:
                 pass
 
-            # 2. Identify knowledge gaps (what we don't know)
-            try:
-                from ..curiosity_engine import identify_knowledge_gaps
-                gaps = identify_knowledge_gaps(pattern.suggested_insight)
-                if gaps:
-                    insight_info["knowledge_gaps"] = [
-                        {"type": g.gap_type.value, "question": g.question}
-                        for g in gaps[:2]
-                    ]
-            except Exception:
-                pass
+            # 2. Knowledge gaps (DEPRECATED: curiosity_engine never wired to production)
+            # Kept as no-op for reference; curiosity_engine may be revisited.
+            # try:
+            #     from ..curiosity_engine import identify_knowledge_gaps
+            #     gaps = identify_knowledge_gaps(pattern.suggested_insight)
+            #     if gaps:
+            #         insight_info["knowledge_gaps"] = [
+            #             {"type": g.gap_type.value, "question": g.question}
+            #             for g in gaps[:2]
+            #         ]
+            # except Exception:
+            #     pass
 
             # 3. Feed to hypothesis tracker (pattern -> hypothesis)
             try:

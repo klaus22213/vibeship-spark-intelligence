@@ -19,7 +19,7 @@ Principle: Ship the learning loop + safety posture + reliability. Defer anything
 
 ### Operator surface area
 - Service runner: `start_spark.bat` (Windows) + `spark up/down/services` (CLI).
-- Dashboards: Spark Pulse + supporting dashboards (see `DASHBOARD_PLAYBOOK.md`).
+- Observability: Spark Pulse (web), Obsidian Observatory (file-based), CLI scripts.
 - Health endpoints: `sparkd /health` and Mind `/health` (when enabled).
 
 ### Reliability + integrity
@@ -69,7 +69,7 @@ PASS only if:
 
 ### Gate D: Abuse Controls
 PASS only if:
-- Mutating `sparkd` endpoints require auth when `SPARKD_TOKEN` is set.
+- Mutating `sparkd` endpoints require bearer auth by default (`SPARKD_TOKEN` or `~/.spark/sparkd.token`).
 - Rate limiting is enabled (per-IP at minimum).
 - Invalid-event quarantine retention is bounded.
 

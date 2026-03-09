@@ -17,9 +17,14 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from urllib.request import Request, urlopen
 
-DEFAULT_SPARKD = os.environ.get("SPARKD_URL") or f"http://127.0.0.1:{os.environ.get('SPARKD_PORT', '8787')}"
+from adapters._common import (
+    DEFAULT_SPARKD,
+    resolve_token as _resolve_token,
+    normalize_sparkd_base_url as _normalize_sparkd_base_url,
+)
 
 
 def post(url: str, obj: dict, token: str = None):
@@ -34,11 +39,13 @@ def post(url: str, obj: dict, token: str = None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sparkd", default=DEFAULT_SPARKD, help="sparkd base URL")
-    ap.add_argument("--token", default=None, help="sparkd token (or set SPARKD_TOKEN env)")
+    ap.add_argument("--token", default=None, help="sparkd token (or set SPARKD_TOKEN env, or use ~/.spark/sparkd.token)")
+    ap.add_argument("--allow-remote", action="store_true", help="allow non-local sparkd URL (disabled by default)")
     args = ap.parse_args()
 
-    token = args.token or os.environ.get("SPARKD_TOKEN")
-    ingest_url = args.sparkd.rstrip("/") + "/ingest"
+    token = _resolve_token(args.token)
+    sparkd_base = _normalize_sparkd_base_url(args.sparkd, allow_remote=args.allow_remote)
+    ingest_url = sparkd_base + "/ingest"
 
     ok = 0
     bad = 0

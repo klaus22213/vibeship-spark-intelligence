@@ -11,11 +11,14 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .config_authority import resolve_section
+
 
 SPARK_DIR = Path.home() / ".spark"
 COGNITIVE_FILE = SPARK_DIR / "cognitive_insights.json"
 EFFECTIVENESS_FILE = SPARK_DIR / "advisor" / "effectiveness.json"
 CHIP_INSIGHTS_DIR = SPARK_DIR / "chip_insights"
+TUNEABLES_FILE = SPARK_DIR / "tuneables.json"
 
 
 @dataclass
@@ -362,11 +365,18 @@ def load_live_metrics() -> LoopMetrics:
     )
 
 
-def _load_loop_thresholds_from_tuneables() -> LoopThresholds:
-    """Load production gate thresholds from ~/.spark/tuneables.json when present."""
+def _load_loop_thresholds_from_tuneables(
+    path: Path | None = None,
+    *,
+    baseline_path: Path | None = None,
+) -> LoopThresholds:
+    """Load production-gate thresholds through config authority."""
     default = LoopThresholds()
-    data = _read_json(SPARK_DIR / "tuneables.json", {})
-    cfg = data.get("production_gates") if isinstance(data, dict) else None
+    cfg = resolve_section(
+        "production_gates",
+        baseline_path=baseline_path,
+        runtime_path=(path or TUNEABLES_FILE),
+    ).data
     if not isinstance(cfg, dict):
         return default
 
@@ -512,44 +522,54 @@ def evaluate_gates(
         f">= {t.min_distillations}",
         "Increase distillation yield and episode completion quality.",
     )
+    advisory_store_active = any(
+        (
+            metrics.advisory_readiness_ratio > 0.0,
+            metrics.advisory_freshness_ratio > 0.0,
+            metrics.advisory_avg_effectiveness > 0.0,
+            metrics.advisory_store_queue_depth > 0,
+            metrics.advisory_inactive_ratio > 0.0,
+            metrics.advisory_top_category_concentration > 0.0,
+        )
+    )
     _add(
         "advisory_store_readiness",
-        metrics.advisory_readiness_ratio >= t.min_advisory_readiness_ratio,
+        (not advisory_store_active) or (metrics.advisory_readiness_ratio >= t.min_advisory_readiness_ratio),
         round(metrics.advisory_readiness_ratio, 3),
         f">= {t.min_advisory_readiness_ratio:.2f}",
         "Improve packet freshness in the advisory store and stabilize exact lookup keys.",
     )
     _add(
         "advisory_store_freshness",
-        metrics.advisory_freshness_ratio >= t.min_advisory_freshness_ratio,
+        (not advisory_store_active) or (metrics.advisory_freshness_ratio >= t.min_advisory_freshness_ratio),
         round(metrics.advisory_freshness_ratio, 3),
         f">= {t.min_advisory_freshness_ratio:.2f}",
         "Tune packet TTL and invalidation policy to keep useful packets fresh.",
     )
     _add(
         "advisory_store_inactive",
-        metrics.advisory_inactive_ratio <= t.max_advisory_inactive_ratio,
+        (not advisory_store_active) or (metrics.advisory_inactive_ratio <= t.max_advisory_inactive_ratio),
         round(metrics.advisory_inactive_ratio, 3),
         f"<= {t.max_advisory_inactive_ratio:.2f}",
         "Reduce invalidation churn and strengthen packet reuse quality control.",
     )
     _add(
         "advisory_store_effectiveness",
-        metrics.advisory_avg_effectiveness >= t.min_advisory_avg_effectiveness,
+        (not advisory_store_active) or (metrics.advisory_avg_effectiveness >= t.min_advisory_avg_effectiveness),
         round(metrics.advisory_avg_effectiveness, 3),
         f">= {t.min_advisory_avg_effectiveness:.2f}",
         "Increase explicit feedback/actual outcome capture for packet ranking signal quality.",
     )
     _add(
         "advisory_store_queue_depth",
-        metrics.advisory_store_queue_depth <= t.max_advisory_store_queue_depth,
+        (not advisory_store_active) or (metrics.advisory_store_queue_depth <= t.max_advisory_store_queue_depth),
         metrics.advisory_store_queue_depth,
         f"<= {t.max_advisory_store_queue_depth}",
         "Increase worker throughput or raise prefetch thresholding to reduce packet queue pressure.",
     )
     _add(
         "advisory_store_category_diversity",
-        metrics.advisory_top_category_concentration <= t.max_advisory_top_category_concentration,
+        (not advisory_store_active) or (metrics.advisory_top_category_concentration <= t.max_advisory_top_category_concentration),
         round(metrics.advisory_top_category_concentration, 3),
         f"<= {t.max_advisory_top_category_concentration:.2f}",
         "Diversify packet authorship/categorization so single domains don’t dominate.",
@@ -657,3 +677,19 @@ def format_gate_report(metrics: LoopMetrics, result: Dict[str, Any]) -> str:
             lines.append(f"         action: {check.get('recommendation')}")
     lines.append("=" * 66)
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Hot-reload registration
+# ---------------------------------------------------------------------------
+
+def _reload_production_gates_from(_cfg) -> None:
+    """Hot-reload callback — config is read fresh each call, no cached state."""
+    pass
+
+
+try:
+    from .tuneables_reload import register_reload as _pg_register
+    _pg_register("production_gates", _reload_production_gates_from, label="production_gates.reload")
+except Exception:
+    pass

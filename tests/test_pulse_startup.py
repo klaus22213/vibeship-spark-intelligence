@@ -16,6 +16,7 @@ def test_start_services_uses_pulse_repo_as_cwd(monkeypatch, tmp_path):
         service_control,
         "service_status",
         lambda bridge_stale_s=90: {
+            "mind": {"running": True},
             "sparkd": {"running": True},
             "bridge_worker": {"running": True},
             "pulse": {"running": False},
@@ -39,8 +40,6 @@ def test_start_services_uses_pulse_repo_as_cwd(monkeypatch, tmp_path):
     monkeypatch.setattr(service_control, "_wait_for_service_ready", lambda *a, **k: True)
 
     result = service_control.start_services(
-        include_dashboard=False,
-        include_meta_ralph=False,
         include_watchdog=False,
     )
 

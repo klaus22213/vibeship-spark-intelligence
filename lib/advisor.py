@@ -17,30 +17,32 @@ The Solution:
 KISS Principle: Single file, simple API, maximum impact.
 """
 
+import hashlib
 import json
 import logging
+import math
+import os
+import re
+import sys
 import threading
 import time
-import hashlib
-import os
-import sys
-import re
-import math
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, List, Any, Tuple
-from dataclasses import dataclass, field, asdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from .advisory_quarantine import record_quarantine_item
 
 # Import existing Spark components
-from .cognitive_learner import get_cognitive_learner, CognitiveCategory
-from .mind_bridge import get_mind_bridge, HAS_REQUESTS
-from .memory_banks import retrieve as bank_retrieve, infer_project_key
-from .advisory_quarantine import record_quarantine_item
+from .cognitive_learner import get_cognitive_learner
 from .distillation_transformer import transform_for_advisory as _transform_distillation
+from .memory_banks import infer_project_key
+from .memory_banks import retrieve as bank_retrieve
+from .mind_bridge import HAS_REQUESTS, get_mind_bridge
 
 # EIDOS integration for distillation retrieval
 try:
-    from .eidos import get_retriever, StructuralRetriever
+    from .eidos import StructuralRetriever, get_retriever
     HAS_EIDOS = True
 except ImportError:
     HAS_EIDOS = False
@@ -85,33 +87,32 @@ _TRANSCRIPT_ARTIFACT_PATTERNS = (
     re.compile(r"^\s*#\s*spark\s", re.I),
 )
 RECENT_OUTCOMES_MAX = 5000
-REPLAY_ADVISORY_ENABLED = os.environ.get("SPARK_ADVISORY_REPLAY_ENABLED", "1") != "0"
-REPLAY_MIN_STRICT_SAMPLES = int(os.environ.get("SPARK_ADVISORY_REPLAY_MIN_STRICT", "4") or 4)
-REPLAY_MIN_IMPROVEMENT_DELTA = float(
-    os.environ.get("SPARK_ADVISORY_REPLAY_MIN_DELTA", "0.20") or 0.20
-)
-REPLAY_MAX_RECORDS = int(os.environ.get("SPARK_ADVISORY_REPLAY_MAX_RECORDS", "3500") or 3500)
-REPLAY_MAX_AGE_S = int(os.environ.get("SPARK_ADVISORY_REPLAY_MAX_AGE_S", str(21 * 86400)) or (21 * 86400))
-REPLAY_STRICT_WINDOW_S = int(os.environ.get("SPARK_ADVISORY_REPLAY_STRICT_WINDOW_S", "1200") or 1200)
-REPLAY_MIN_CONTEXT_MATCH = float(os.environ.get("SPARK_ADVISORY_REPLAY_MIN_CONTEXT", "0.12") or 0.12)
-REPLAY_MODE = "replay" if REPLAY_ADVISORY_ENABLED else "off"
+# Defaults — overridden by config-authority resolution in _load_advisor_config().
+REPLAY_ADVISORY_ENABLED = True
+REPLAY_MIN_STRICT_SAMPLES = 4
+REPLAY_MIN_IMPROVEMENT_DELTA = 0.20
+REPLAY_MAX_RECORDS = 3500
+REPLAY_MAX_AGE_S = 21 * 86400
+REPLAY_STRICT_WINDOW_S = 1200
+REPLAY_MIN_CONTEXT_MATCH = 0.12
+REPLAY_MODE = "replay"
 GUIDANCE_STYLE = "balanced"
 
-# Thresholds (Improvement #8: Advisor Integration tuneables)
-# Defaults — overridden by ~/.spark/tuneables.json → "advisor" section at module load.
-MIN_RELIABILITY_FOR_ADVICE = 0.5  # Lowered from 0.6 for more advice coverage
+# Thresholds — overridden by config-authority resolution in _load_advisor_config().
+MIN_RELIABILITY_FOR_ADVICE = 0.5
 MIN_VALIDATIONS_FOR_STRONG_ADVICE = 2
-# Default to a wider surface area; ranking/gates should keep quality high.
-# Some experiments may tune this lower via config.
 MAX_ADVICE_ITEMS = 8
-ADVICE_CACHE_TTL_SECONDS = 120  # 2 minutes (lowered from 5 for fresher advice)
-MIN_RANK_SCORE = 0.35  # Additive 3-factor scoring: avg good insight ~0.50, weak ~0.35
+ADVICE_CACHE_TTL_SECONDS = 120
+MIN_RANK_SCORE = 0.35
 CATEGORY_EFFECTIVENESS_MIN_SURFACE = 6
 CATEGORY_EFFECTIVENESS_DECAY_SECONDS = 14 * 24 * 3600
 CATEGORY_EFFECTIVENESS_STALE_SECONDS = 180 * 24 * 3600
-MIND_MAX_STALE_SECONDS = float(os.environ.get("SPARK_ADVISOR_MIND_MAX_STALE_S", "0"))
-MIND_STALE_ALLOW_IF_EMPTY = os.environ.get("SPARK_ADVISOR_MIND_STALE_ALLOW_IF_EMPTY", "1") != "0"
-MIND_MIN_SALIENCE = float(os.environ.get("SPARK_ADVISOR_MIND_MIN_SALIENCE", "0.5"))
+AUTO_TUNER_SOURCE_BOOSTS: Dict[str, float] = {}
+MIND_MAX_STALE_SECONDS: float = 0.0
+MIND_STALE_ALLOW_IF_EMPTY: bool = True
+MIND_MIN_SALIENCE: float = 0.5
+MIND_RESERVE_SLOTS: int = 1
+MIND_RESERVE_MIN_RANK: float = 0.45
 RETRIEVAL_ROUTE_LOG = ADVISOR_DIR / "retrieval_router.jsonl"
 RETRIEVAL_ROUTE_LOG_MAX = 800
 
@@ -320,8 +321,48 @@ DEFAULT_HIGH_RISK_HINTS = (
     "session",
     "memory retrieval",
 )
-X_SOCIAL_MARKERS: Tuple[str, ...] = ()
+X_SOCIAL_MARKERS: Tuple[str, ...] = (
+    "tweet",
+    "retweet",
+    "reply",
+    "replies",
+    "thread",
+    "threaded",
+    "hashtag",
+    "x_post",
+    "x post",
+    "xpost",
+    "x-post",
+    "x.com",
+    "twitter",
+    "social network",
+    "social networks",
+    "social feed",
+    "social media",
+    "engagement",
+    "follower",
+    "followers",
+    "timeline",
+)
 RETRIEVAL_DOMAIN_MARKERS: Dict[str, Tuple[str, ...]] = {
+    "x_social": (
+        "tweet",
+        "x_post",
+        "x post",
+        "xpost",
+        "x-post",
+        "retweet",
+        "reply",
+        "replies",
+        "hashtag",
+        "social",
+        "engagement",
+        "follower",
+        "followers",
+        "tweeting",
+        "social media",
+        "thread",
+    ),
     "memory": (
         "memory",
         "retrieval",
@@ -422,6 +463,9 @@ RETRIEVAL_DOMAIN_MARKERS: Dict[str, Tuple[str, ...]] = {
     ),
 }
 RETRIEVAL_TOOL_DOMAIN_HINTS: Dict[str, str] = {
+    "x_post": "x_social",
+    "tweet": "x_social",
+    "reply": "x_social",
     "edit": "coding",
     "bash": "coding",
     "read": "coding",
@@ -548,6 +592,9 @@ def _norm_retrieval_domain(value: Any) -> str:
     aliases = {
         "ui": "ui_design",
         "ux": "ui_design",
+        "social": "x_social",
+        "xsocial": "x_social",
+        "x_social": "x_social",
     }
     return aliases.get(text, text)
 
@@ -569,34 +616,28 @@ def _chips_disabled() -> bool:
 
 
 def _chips_enabled() -> bool:
+    """Check if chip insights are enabled.
+
+    Advisor uses default-ON semantics for local OSS dev (empty env = enabled).
+    This differs from bridge_cycle/chips which use default-OFF via feature_flags.
+    Reads env directly since this is called per-request and must reflect current state.
+    """
     if str(os.environ.get("SPARK_ADVISORY_DISABLE_CHIPS", "")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+        "1", "true", "yes", "on",
     }:
         return False
-    chips_switch = str(os.environ.get("SPARK_CHIPS_ENABLED", "")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    premium_switch = str(os.environ.get("SPARK_PREMIUM_TOOLS", "")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    chips_raw = str(os.environ.get("SPARK_CHIPS_ENABLED", "")).strip().lower()
+    premium_raw = str(os.environ.get("SPARK_PREMIUM_TOOLS", "")).strip().lower()
+    truthy = {"1", "true", "yes", "on"}
+    chips_switch = True if not chips_raw else chips_raw in truthy
+    premium_switch = True if not premium_raw else premium_raw in truthy
     return chips_switch and premium_switch
 
 
 def _premium_tools_enabled() -> bool:
+    """Check if premium tools are enabled. Reads env directly per-request."""
     return str(os.environ.get("SPARK_PREMIUM_TOOLS", "")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+        "1", "true", "yes", "on",
     }
 
 
@@ -608,10 +649,13 @@ def _load_advisor_config() -> None:
     """
     global MIN_RELIABILITY_FOR_ADVICE, MIN_VALIDATIONS_FOR_STRONG_ADVICE
     global MAX_ADVICE_ITEMS, ADVICE_CACHE_TTL_SECONDS, MIN_RANK_SCORE
+    global AUTO_TUNER_SOURCE_BOOSTS
     global MIND_MAX_STALE_SECONDS, MIND_STALE_ALLOW_IF_EMPTY, MIND_MIN_SALIENCE
+    global MIND_RESERVE_SLOTS, MIND_RESERVE_MIN_RANK
     global REPLAY_ADVISORY_ENABLED, REPLAY_MIN_STRICT_SAMPLES, REPLAY_MIN_IMPROVEMENT_DELTA
     global REPLAY_MAX_RECORDS, REPLAY_MAX_AGE_S, REPLAY_STRICT_WINDOW_S, REPLAY_MIN_CONTEXT_MATCH
     global REPLAY_MODE, GUIDANCE_STYLE
+    AUTO_TUNER_SOURCE_BOOSTS = {}
     try:
         # Tests should be deterministic and not depend on user-local ~/.spark state.
         # However, some unit tests *do* validate this loader by monkeypatching Path.home().
@@ -630,20 +674,51 @@ def _load_advisor_config() -> None:
                     return
             except Exception:
                 return
+        from .config_authority import env_bool, env_float, env_int, resolve_section
         tuneables = Path.home() / ".spark" / "tuneables.json"
         if not tuneables.exists():
             return
-        try:
-            data = json.loads(tuneables.read_text(encoding="utf-8-sig"))
-        except Exception:
-            data = json.loads(tuneables.read_text(encoding="utf-8"))
-        cfg = data.get("advisor") or {}
+        cfg = resolve_section(
+            "advisor",
+            runtime_path=tuneables,
+            env_overrides={
+                "replay_enabled": env_bool("SPARK_ADVISORY_REPLAY_ENABLED"),
+                "replay_min_strict": env_int("SPARK_ADVISORY_REPLAY_MIN_STRICT"),
+                "replay_min_delta": env_float("SPARK_ADVISORY_REPLAY_MIN_DELTA"),
+                "replay_max_records": env_int("SPARK_ADVISORY_REPLAY_MAX_RECORDS"),
+                "replay_max_age_s": env_int("SPARK_ADVISORY_REPLAY_MAX_AGE_S"),
+                "replay_strict_window_s": env_int("SPARK_ADVISORY_REPLAY_STRICT_WINDOW_S"),
+                "replay_min_context": env_float("SPARK_ADVISORY_REPLAY_MIN_CONTEXT"),
+                "mind_max_stale_s": env_float("SPARK_ADVISOR_MIND_MAX_STALE_S"),
+                "mind_stale_allow_if_empty": env_bool("SPARK_ADVISOR_MIND_STALE_ALLOW_IF_EMPTY"),
+                "mind_min_salience": env_float("SPARK_ADVISOR_MIND_MIN_SALIENCE"),
+                "mind_reserve_slots": env_int("SPARK_ADVISOR_MIND_RESERVE_SLOTS"),
+                "mind_reserve_min_rank": env_float("SPARK_ADVISOR_MIND_RESERVE_MIN_RANK"),
+            },
+        ).data
         if not isinstance(cfg, dict):
             cfg = {}
+        auto_cfg = resolve_section("auto_tuner", runtime_path=tuneables).data
+        if isinstance(auto_cfg, dict):
+            raw_boosts = auto_cfg.get("source_boosts")
+            if isinstance(raw_boosts, dict):
+                parsed: Dict[str, float] = {}
+                for raw_source, raw_boost in raw_boosts.items():
+                    source = str(raw_source or "").strip().lower()
+                    if not source:
+                        continue
+                    try:
+                        boost = float(raw_boost)
+                    except Exception:
+                        continue
+                    if not math.isfinite(boost):
+                        continue
+                    parsed[source] = max(0.0, min(2.0, boost))
+                AUTO_TUNER_SOURCE_BOOSTS = parsed
         # Fall back to top-level "values" for advice_cache_ttl (backward compat)
-        values = data.get("values") or {}
-        if isinstance(values, dict) and "advice_cache_ttl" in values and "cache_ttl" not in cfg:
-            cfg["cache_ttl"] = values["advice_cache_ttl"]
+        values_cfg = resolve_section("values", runtime_path=tuneables).data
+        if isinstance(values_cfg, dict) and "advice_cache_ttl" in values_cfg and "cache_ttl" not in cfg:
+            cfg["cache_ttl"] = values_cfg["advice_cache_ttl"]
         if "min_reliability" in cfg:
             MIN_RELIABILITY_FOR_ADVICE = float(cfg["min_reliability"])
         if "min_validations_strong" in cfg:
@@ -663,6 +738,10 @@ def _load_advisor_config() -> None:
             )
         if "mind_min_salience" in cfg:
             MIND_MIN_SALIENCE = max(0.0, min(1.0, float(cfg["mind_min_salience"])))
+        if "mind_reserve_slots" in cfg:
+            MIND_RESERVE_SLOTS = max(0, min(4, int(cfg.get("mind_reserve_slots") or 0)))
+        if "mind_reserve_min_rank" in cfg:
+            MIND_RESERVE_MIN_RANK = max(0.0, min(1.0, float(cfg.get("mind_reserve_min_rank") or 0.0)))
 
         if "replay_mode" in cfg:
             mode = str(cfg.get("replay_mode") or "").strip().lower()
@@ -705,6 +784,43 @@ def _load_advisor_config() -> None:
 _load_advisor_config()
 
 
+def _compose_source_quality_with_boosts(base_quality: Dict[str, float]) -> Dict[str, float]:
+    merged: Dict[str, float] = {}
+    for source, raw_value in dict(base_quality or {}).items():
+        try:
+            value = float(raw_value)
+        except Exception:
+            continue
+        if not math.isfinite(value):
+            continue
+        merged[str(source)] = max(0.0, min(2.0, value))
+
+    for source, raw_boost in dict(AUTO_TUNER_SOURCE_BOOSTS or {}).items():
+        normalized = str(source or "").strip().lower()
+        if not normalized:
+            continue
+        try:
+            boost = float(raw_boost)
+        except Exception:
+            continue
+        if not math.isfinite(boost):
+            continue
+        base = float(merged.get(normalized, 0.50))
+        merged[normalized] = max(0.0, min(2.0, base * max(0.0, min(2.0, boost))))
+    return merged
+
+
+def _refresh_live_advisor_source_boosts() -> None:
+    instance = globals().get("_advisor")
+    if instance is None:
+        return
+    try:
+        base_quality = getattr(instance, "_SOURCE_QUALITY", {}) or {}
+        instance._SOURCE_BOOST = _compose_source_quality_with_boosts(base_quality)
+    except Exception:
+        pass
+
+
 def _reload_advisor_from(cfg: Dict[str, Any]) -> None:
     """Hot-reload advisor tuneables from coordinator-supplied dict.
 
@@ -712,11 +828,13 @@ def _reload_advisor_from(cfg: Dict[str, Any]) -> None:
     reads multiple sections (advisor, advisory_preferences, retrieval).
     """
     _load_advisor_config()
+    _refresh_live_advisor_source_boosts()
 
 
 try:
     from lib.tuneables_reload import register_reload as _advisor_register
     _advisor_register("advisor", _reload_advisor_from, label="advisor.reload_from")
+    _advisor_register("auto_tuner", _reload_advisor_from, label="advisor.reload_from.auto_tuner")
 except ImportError:
     pass
 
@@ -724,6 +842,7 @@ except ImportError:
 def reload_advisor_config() -> Dict[str, Any]:
     """Reload advisor tuneables and return the effective replay/user preference subset."""
     _load_advisor_config()
+    _refresh_live_advisor_source_boosts()
     return {
         "replay_mode": REPLAY_MODE,
         "guidance_style": GUIDANCE_STYLE,
@@ -736,6 +855,7 @@ def reload_advisor_config() -> Dict[str, Any]:
         "replay_min_context": float(REPLAY_MIN_CONTEXT_MATCH),
         "max_items": int(MAX_ADVICE_ITEMS),
         "min_rank_score": float(MIN_RANK_SCORE),
+        "source_boosts": dict(AUTO_TUNER_SOURCE_BOOSTS),
     }
 
 
@@ -1019,6 +1139,8 @@ class SparkAdvisor:
         self._memory_emotion_cfg_cache: Dict[str, Any] = dict(MEMORY_EMOTION_DEFAULTS)
         self._memory_emotion_cfg_mtime: Optional[float] = None
         self._last_minimax_rerank_ts: float = 0.0
+        # Legacy benchmark/profile tooling mutates this map directly.
+        self._SOURCE_BOOST: Dict[str, float] = _compose_source_quality_with_boosts(self._SOURCE_QUALITY)
 
         # Prefilter cache: avoid per-query regex tokenization across large insight sets.
         # key -> (blob_hash, token_set, blob_lower)
@@ -1296,8 +1418,8 @@ class SparkAdvisor:
         2. Merge with in-memory deltas
         3. Write atomically via temp file
         """
-        import tempfile
         import os
+        import tempfile
 
         try:
             # Read current disk state to merge (handles multiple processes)
@@ -1674,20 +1796,46 @@ class SparkAdvisor:
         return policy
 
     def _load_retrieval_policy(self) -> Dict[str, Any]:
-        """Load retrieval routing policy from tuneables + env."""
-        level = str(os.getenv("SPARK_RETRIEVAL_LEVEL", "1") or "1").strip()
+        """Load retrieval routing policy from tuneables + env via config-authority."""
+        level = "1"
+        policy: Dict[str, Any] = {}
+
+        # Resolve retrieval section via config-authority (handles env overrides).
+        retrieval_cfg: Dict[str, Any] = {}
+        try:
+            from .config_authority import env_bool, env_float, env_int, env_str, resolve_section
+            retrieval_cfg = resolve_section(
+                "retrieval",
+                env_overrides={
+                    "mode": env_str("SPARK_RETRIEVAL_MODE"),
+                    "level": env_str("SPARK_RETRIEVAL_LEVEL"),
+                    "minimax_fast_rerank": env_bool("SPARK_ADVISORY_MINIMAX_FAST_RERANK"),
+                    "minimax_fast_rerank_top_k": env_int("SPARK_ADVISORY_MINIMAX_TOP_K"),
+                    "minimax_fast_rerank_min_items": env_int("SPARK_ADVISORY_MINIMAX_MIN_ITEMS"),
+                    "minimax_fast_rerank_min_complexity": env_int("SPARK_ADVISORY_MINIMAX_MIN_COMPLEXITY"),
+                    "minimax_fast_rerank_high_volume_min_items": env_int("SPARK_ADVISORY_MINIMAX_HIGH_VOLUME_ITEMS"),
+                    "minimax_fast_rerank_require_agentic": env_bool("SPARK_ADVISORY_MINIMAX_REQUIRE_AGENTIC"),
+                    "minimax_fast_rerank_model": env_str("SPARK_ADVISORY_MINIMAX_MODEL"),
+                    "minimax_fast_rerank_timeout_s": env_float("SPARK_ADVISORY_MINIMAX_TIMEOUT_S"),
+                    "minimax_fast_rerank_cooldown_s": env_float("SPARK_ADVISORY_MINIMAX_COOLDOWN_S"),
+                },
+            ).data
+        except Exception:
+            pass
+
+        # Determine level from resolved config.
+        level = str(retrieval_cfg.get("level") or "1").strip()
         if level not in DEFAULT_RETRIEVAL_PROFILES:
             level = "1"
         policy = dict(DEFAULT_RETRIEVAL_PROFILES[level])
         policy["level"] = level
 
-        # Optional overrides from tuneables.json -> retrieval section.
+        # Apply overrides from tuneables.json -> retrieval section (file-based).
         advisor_policy: Optional[Dict[str, Any]] = None
         retrieval_keys_present: set = set()
         try:
             tuneables = Path.home() / ".spark" / "tuneables.json"
             if tuneables.exists():
-                # Windows editors commonly write UTF-8 with BOM; accept both.
                 data = json.loads(tuneables.read_text(encoding="utf-8-sig"))
                 advisor = data.get("advisor") or {}
                 if isinstance(advisor, dict):
@@ -1711,84 +1859,42 @@ class SparkAdvisor:
                         policy["domain_profiles"] = domain_profiles
                     overrides = retrieval.get("overrides") or {}
                     if isinstance(overrides, dict):
-                        for key in (
-                            "semantic_context_min",
-                            "semantic_lexical_min",
-                            "semantic_strong_override",
-                            "lexical_weight",
-                            "semantic_intent_min",
-                            "intent_coverage_weight",
-                            "support_boost_weight",
-                            "reliability_weight",
-                            "minimax_fast_rerank",
-                            "minimax_fast_rerank_top_k",
-                            "minimax_fast_rerank_min_items",
-                            "minimax_fast_rerank_min_complexity",
+                        minimax_keys = {
+                            "minimax_fast_rerank", "minimax_fast_rerank_top_k",
+                            "minimax_fast_rerank_min_items", "minimax_fast_rerank_min_complexity",
                             "minimax_fast_rerank_high_volume_min_items",
-                            "minimax_fast_rerank_require_agentic",
-                            "minimax_fast_rerank_model",
-                            "minimax_fast_rerank_timeout_s",
-                            "minimax_fast_rerank_cooldown_s",
-                        ):
+                            "minimax_fast_rerank_require_agentic", "minimax_fast_rerank_model",
+                            "minimax_fast_rerank_timeout_s", "minimax_fast_rerank_cooldown_s",
+                        }
+                        tracked = {
+                            "semantic_context_min", "semantic_lexical_min",
+                            "semantic_strong_override", "lexical_weight",
+                            "semantic_intent_min", "intent_coverage_weight",
+                            "support_boost_weight", "reliability_weight",
+                        } | minimax_keys
+                        for key in tracked:
                             if key in overrides:
                                 retrieval_keys_present.add(key)
                         policy.update(overrides)
-                    # Flat top-level retrieval keys are also treated as overrides.
                     for key in (
-                        "mode",
-                        "gate_strategy",
-                        "semantic_limit",
-                        "semantic_context_min",
-                        "semantic_lexical_min",
-                        "semantic_strong_override",
-                        "max_queries",
-                        "agentic_query_limit",
-                        "agentic_deadline_ms",
-                        "agentic_rate_limit",
-                        "agentic_rate_window",
-                        "fast_path_budget_ms",
-                        "deny_escalation_when_over_budget",
-                        "prefilter_enabled",
-                        "prefilter_max_insights",
-                        "prefilter_drop_low_signal",
-                        "lexical_weight",
-                        "intent_coverage_weight",
-                        "support_boost_weight",
-                        "reliability_weight",
-                        "bm25_k1",
-                        "bm25_b",
-                        "bm25_mix",
-                        "semantic_intent_min",
-                        "complexity_threshold",
-                        "min_results_no_escalation",
-                        "min_top_score_no_escalation",
-                        "escalate_on_weak_primary",
-                        "escalate_on_high_risk",
-                        "escalate_on_trigger",
-                        "domain_profile_enabled",
+                        "mode", "gate_strategy", "semantic_limit",
+                        "semantic_context_min", "semantic_lexical_min",
+                        "semantic_strong_override", "max_queries",
+                        "agentic_query_limit", "agentic_deadline_ms",
+                        "agentic_rate_limit", "agentic_rate_window",
+                        "fast_path_budget_ms", "deny_escalation_when_over_budget",
+                        "prefilter_enabled", "prefilter_max_insights",
+                        "prefilter_drop_low_signal", "lexical_weight",
+                        "intent_coverage_weight", "support_boost_weight",
+                        "reliability_weight", "bm25_k1", "bm25_b", "bm25_mix",
+                        "semantic_intent_min", "complexity_threshold",
+                        "min_results_no_escalation", "min_top_score_no_escalation",
+                        "escalate_on_weak_primary", "escalate_on_high_risk",
+                        "escalate_on_trigger", "domain_profile_enabled",
                         "domain_profiles",
                     ):
                         if key in retrieval:
                             policy[key] = retrieval.get(key)
-                        if key in {
-                            "semantic_context_min",
-                            "semantic_lexical_min",
-                            "semantic_strong_override",
-                            "lexical_weight",
-                            "semantic_intent_min",
-                            "intent_coverage_weight",
-                            "support_boost_weight",
-                            "reliability_weight",
-                            "minimax_fast_rerank",
-                            "minimax_fast_rerank_top_k",
-                            "minimax_fast_rerank_min_items",
-                            "minimax_fast_rerank_min_complexity",
-                            "minimax_fast_rerank_high_volume_min_items",
-                            "minimax_fast_rerank_require_agentic",
-                            "minimax_fast_rerank_model",
-                            "minimax_fast_rerank_timeout_s",
-                            "minimax_fast_rerank_cooldown_s",
-                        }:
                             retrieval_keys_present.add(key)
         except Exception:
             pass
@@ -1799,59 +1905,20 @@ class SparkAdvisor:
             effective_policy=policy,
         )
 
-        env_mode = str(os.getenv("SPARK_RETRIEVAL_MODE", "") or "").strip().lower()
-        if env_mode in {"auto", "embeddings_only", "hybrid_agentic"}:
-            policy["mode"] = env_mode
-
-        env_minimax_fast = str(os.getenv("SPARK_ADVISORY_MINIMAX_FAST_RERANK", "") or "").strip().lower()
-        if env_minimax_fast in {"1", "true", "yes", "on"}:
-            policy["minimax_fast_rerank"] = True
-        elif env_minimax_fast in {"0", "false", "no", "off"}:
-            policy["minimax_fast_rerank"] = False
-        env_minimax_top_k = os.getenv("SPARK_ADVISORY_MINIMAX_TOP_K")
-        if env_minimax_top_k is not None:
-            try:
-                policy["minimax_fast_rerank_top_k"] = max(4, int(env_minimax_top_k))
-            except Exception:
-                pass
-        env_minimax_min_items = os.getenv("SPARK_ADVISORY_MINIMAX_MIN_ITEMS")
-        if env_minimax_min_items is not None:
-            try:
-                policy["minimax_fast_rerank_min_items"] = max(6, int(env_minimax_min_items))
-            except Exception:
-                pass
-        env_minimax_min_complexity = os.getenv("SPARK_ADVISORY_MINIMAX_MIN_COMPLEXITY")
-        if env_minimax_min_complexity is not None:
-            try:
-                policy["minimax_fast_rerank_min_complexity"] = max(0, int(env_minimax_min_complexity))
-            except Exception:
-                pass
-        env_minimax_high_volume_items = os.getenv("SPARK_ADVISORY_MINIMAX_HIGH_VOLUME_ITEMS")
-        if env_minimax_high_volume_items is not None:
-            try:
-                policy["minimax_fast_rerank_high_volume_min_items"] = max(0, int(env_minimax_high_volume_items))
-            except Exception:
-                pass
-        env_minimax_require_agentic = str(os.getenv("SPARK_ADVISORY_MINIMAX_REQUIRE_AGENTIC") or "").strip().lower()
-        if env_minimax_require_agentic in {"1", "true", "yes", "on"}:
-            policy["minimax_fast_rerank_require_agentic"] = True
-        elif env_minimax_require_agentic in {"0", "false", "no", "off"}:
-            policy["minimax_fast_rerank_require_agentic"] = False
-        env_minimax_model = str(os.getenv("SPARK_ADVISORY_MINIMAX_MODEL") or "").strip()
-        if env_minimax_model:
-            policy["minimax_fast_rerank_model"] = env_minimax_model
-        env_minimax_timeout = os.getenv("SPARK_ADVISORY_MINIMAX_TIMEOUT_S")
-        if env_minimax_timeout is not None:
-            try:
-                policy["minimax_fast_rerank_timeout_s"] = max(2.0, float(env_minimax_timeout))
-            except Exception:
-                pass
-        env_minimax_cooldown = os.getenv("SPARK_ADVISORY_MINIMAX_COOLDOWN_S")
-        if env_minimax_cooldown is not None:
-            try:
-                policy["minimax_fast_rerank_cooldown_s"] = max(0.0, float(env_minimax_cooldown))
-            except Exception:
-                pass
+        # Apply resolved config-authority values for minimax + mode (env wins).
+        if retrieval_cfg:
+            env_mode = str(retrieval_cfg.get("mode") or "").strip().lower()
+            if env_mode in {"auto", "embeddings_only", "hybrid_agentic"}:
+                policy["mode"] = env_mode
+            for mk in (
+                "minimax_fast_rerank", "minimax_fast_rerank_top_k",
+                "minimax_fast_rerank_min_items", "minimax_fast_rerank_min_complexity",
+                "minimax_fast_rerank_high_volume_min_items",
+                "minimax_fast_rerank_require_agentic", "minimax_fast_rerank_model",
+                "minimax_fast_rerank_timeout_s", "minimax_fast_rerank_cooldown_s",
+            ):
+                if mk in retrieval_cfg:
+                    policy[mk] = retrieval_cfg[mk]
 
         # Normalize types.
         policy["mode"] = str(policy.get("mode") or "auto").strip().lower()
@@ -1955,33 +2022,26 @@ class SparkAdvisor:
 
         cfg = dict(MEMORY_EMOTION_DEFAULTS)
         try:
-            if tuneables.exists():
-                data = json.loads(tuneables.read_text(encoding="utf-8-sig"))
-                section = data.get("memory_emotion") if isinstance(data, dict) else None
-                if isinstance(section, dict):
-                    cfg["enabled"] = _parse_bool(section.get("enabled"), cfg["enabled"])
-                    if "advisory_rerank_weight" in section:
-                        cfg["advisory_rerank_weight"] = _safe_float(
-                            section.get("advisory_rerank_weight"),
-                            cfg["advisory_rerank_weight"],
-                        )
-                    if "advisory_min_state_similarity" in section:
-                        cfg["advisory_min_state_similarity"] = _safe_float(
-                            section.get("advisory_min_state_similarity"),
-                            cfg["advisory_min_state_similarity"],
-                        )
+            from .config_authority import env_bool, env_float, resolve_section
+            section = resolve_section(
+                "memory_emotion",
+                env_overrides={
+                    "enabled": env_bool("SPARK_ADVISORY_MEMORY_EMOTION_ENABLED"),
+                    "retrieval_state_match_weight": env_float("SPARK_ADVISORY_MEMORY_EMOTION_WEIGHT"),
+                    "retrieval_min_state_similarity": env_float("SPARK_ADVISORY_MEMORY_EMOTION_MIN_SIM"),
+                },
+            ).data
+            cfg["enabled"] = _parse_bool(section.get("enabled"), cfg["enabled"])
+            cfg["advisory_rerank_weight"] = _safe_float(
+                section.get("retrieval_state_match_weight"),
+                cfg["advisory_rerank_weight"],
+            )
+            cfg["advisory_min_state_similarity"] = _safe_float(
+                section.get("retrieval_min_state_similarity"),
+                cfg["advisory_min_state_similarity"],
+            )
         except Exception:
             pass
-
-        env_enabled = os.getenv("SPARK_ADVISORY_MEMORY_EMOTION_ENABLED")
-        if env_enabled is not None:
-            cfg["enabled"] = _parse_bool(env_enabled, cfg["enabled"])
-        env_weight = os.getenv("SPARK_ADVISORY_MEMORY_EMOTION_WEIGHT")
-        if env_weight is not None:
-            cfg["advisory_rerank_weight"] = _safe_float(env_weight, cfg["advisory_rerank_weight"])
-        env_min_sim = os.getenv("SPARK_ADVISORY_MEMORY_EMOTION_MIN_SIM")
-        if env_min_sim is not None:
-            cfg["advisory_min_state_similarity"] = _safe_float(env_min_sim, cfg["advisory_min_state_similarity"])
 
         cfg["advisory_rerank_weight"] = max(0.0, float(cfg.get("advisory_rerank_weight", 0.0)))
         cfg["advisory_min_state_similarity"] = _clamp_01(
@@ -2494,14 +2554,22 @@ class SparkAdvisor:
         advice_list.extend(self._get_bank_advice(context))
 
         # 2. Query cognitive insights (semantic + keyword fallback)
-        advice_list.extend(
-            self._get_cognitive_advice(
+        try:
+            cognitive_advice = self._get_cognitive_advice(
                 tool_name,
                 context,
-                semantic_context=semantic_context,
+                semantic_context,
                 trace_id=trace_id,
             )
-        )
+        except TypeError as exc:
+            msg = str(exc)
+            if "unexpected keyword argument 'trace_id'" in msg or "positional arguments but" in msg:
+                # Backward-compatible call shape for tests/overrides that still
+                # implement the pre-trace_id signature.
+                cognitive_advice = self._get_cognitive_advice(tool_name, context, semantic_context)
+            else:
+                raise
+        advice_list.extend(cognitive_advice)
 
         # 2.5. Query chip insights (domain-specific intelligence).
         advice_list.extend(self._get_chip_advice(context))
@@ -2549,6 +2617,9 @@ class SparkAdvisor:
                 existing_advice=advice_list,
             )
         )
+
+        # 13. Workflow evidence (tool failure/recovery from workflow summaries)
+        advice_list.extend(self._get_workflow_advice(tool_name, context))
 
         # Global domain guard: do not let X-social specific learnings leak
         # into non-social tasks from non-semantic sources (chip/mind/cognitive/etc.).
@@ -2620,6 +2691,7 @@ class SparkAdvisor:
 
         # Drop low-quality items — prefer fewer, higher-quality results
         advice_list = [a for a in advice_list if self._rank_score(a) >= MIN_RANK_SCORE]
+        advice_list = self._apply_mind_slot_reserve(advice_list, max_items=MAX_ADVICE_ITEMS)
 
         # Limit to top N
         advice_list = advice_list[:MAX_ADVICE_ITEMS]
@@ -2682,6 +2754,59 @@ class SparkAdvisor:
                 continue
             merged.append(a)
         return merged
+
+    # -- LLM area hooks (opt-in via llm_areas tuneable section) --
+
+    @staticmethod
+    def _llm_area_retrieval_rewrite(query: str, tool_name: str) -> str:
+        """LLM area: rewrite retrieval query for better recall.
+
+        When disabled (default), returns query unchanged.
+        """
+        try:
+            from .llm_area_prompts import format_prompt
+            from .llm_dispatch import llm_area_call
+
+            prompt = format_prompt(
+                "retrieval_rewrite",
+                query=query[:300],
+                tool_name=tool_name or "unknown",
+            )
+            result = llm_area_call("retrieval_rewrite", prompt, fallback=query)
+            if result.used_llm and result.text and result.text != query:
+                return result.text
+            return query
+        except Exception:
+            return query
+
+    @staticmethod
+    def _llm_area_retrieval_explain(
+        base_reason: str,
+        insight_text: str,
+        query: str,
+        context_match: float,
+    ) -> str:
+        """LLM area: annotate retrieval result with relevance explanation.
+
+        When disabled (default), returns base_reason unchanged.
+        """
+        try:
+            from .llm_area_prompts import format_prompt
+            from .llm_dispatch import llm_area_call
+
+            prompt = format_prompt(
+                "retrieval_explain",
+                insight=insight_text[:300],
+                query=query[:200],
+                match_score=f"{context_match:.2f}",
+                base_reason=base_reason[:200],
+            )
+            result = llm_area_call("retrieval_explain", prompt, fallback=base_reason)
+            if result.used_llm and result.text:
+                return result.text
+            return base_reason
+        except Exception:
+            return base_reason
 
     def _get_semantic_cognitive_advice(
         self,
@@ -2763,6 +2888,10 @@ class SparkAdvisor:
         should_escalate = False
         escalate_reasons: List[str] = []
         primary_results: List[Any] = []
+
+        # LLM area: retrieval_rewrite — enhance query before retrieval
+        context = self._llm_area_retrieval_rewrite(context, tool_name)
+
         primary_start = time.perf_counter()
         try:
             primary_results = list(retriever.retrieve(context, active_insights, limit=semantic_limit))
@@ -2969,6 +3098,7 @@ class SparkAdvisor:
         filtered_low_match = 0
         filtered_domain_mismatch = 0
         for r in ranked_rows[:semantic_limit]:
+            is_social_query = self._is_x_social_query(context)
             if hasattr(self.cognitive, "is_noise_insight") and self.cognitive.is_noise_insight(r.insight_text):
                 continue
             insight_key = str(getattr(r, "insight_key", "") or "")
@@ -2980,7 +3110,7 @@ class SparkAdvisor:
             if support_count > 1:
                 confidence = min(0.98, confidence + min(0.12, 0.04 * float(support_count - 1)))
             source = "trigger" if str(getattr(r, "source_type", "") or "") == "trigger" else semantic_source
-            if self._is_x_social_insight(str(getattr(r, "insight_text", "") or "")):
+            if (not is_social_query) and self._is_x_social_insight(str(getattr(r, "insight_text", "") or "")):
                 filtered_domain_mismatch += 1
                 continue
             semantic_sim = float(getattr(r, "semantic_sim", 0.0) or 0.0)
@@ -3006,6 +3136,11 @@ class SparkAdvisor:
                 reason = base_reason or f"Hybrid-agentic route: {route_reason}"
             else:
                 reason = base_reason or "Semantic route (embeddings primary)"
+
+            # LLM area: retrieval_explain — annotate result with relevance explanation
+            reason = self._llm_area_retrieval_explain(
+                reason, r.insight_text, context, context_match,
+            )
 
             # Propagate advisory_quality from cognitive insight if available
             _adv_q = {}
@@ -3109,10 +3244,24 @@ class SparkAdvisor:
         return [f"{t} failure pattern and fix" for t in facets]
 
     def _is_x_social_query(self, text: str) -> bool:
-        return False
+        body = str(text or "").strip().lower()
+        if not body:
+            return False
+        normalized = re.sub(r"[\s_]+", " ", body)
+        return any(marker in normalized for marker in X_SOCIAL_MARKERS)
 
     def _is_x_social_insight(self, text: str) -> bool:
-        return False
+        body = str(text or "").strip().lower()
+        if not body:
+            return False
+        normalized = re.sub(r"[\s_]+", " ", body)
+        return any(marker in normalized for marker in X_SOCIAL_MARKERS) or any(
+            token in body
+            for token in (
+                "multiplier granted",
+                "tweet reply",
+            )
+        )
 
     def _intent_terms(self, text: str) -> set:
         tokens = {t for t in re.findall(r"[a-z0-9_]+", str(text or "").lower()) if len(t) >= 3}
@@ -3147,6 +3296,7 @@ class SparkAdvisor:
             return list(advice_list)
         if allowed == {"general"}:
             return list(advice_list)
+        is_social_context = self._is_x_social_query(context)
 
         out: List[Advice] = []
         for advice in advice_list:
@@ -3155,6 +3305,10 @@ class SparkAdvisor:
                 adv_domain = str(adv_q.get("domain", "general") or "general").lower()
             else:
                 adv_domain = "general"
+
+            if (not is_social_context) and self._is_x_social_insight(advice.text or ""):
+                continue
+
             if adv_domain in ("", "general"):
                 out.append(advice)
                 continue
@@ -3308,6 +3462,10 @@ class SparkAdvisor:
                 continue
             # Filter metadata patterns like "X: Y = Z" (Task #16)
             if self._is_metadata_pattern(text):
+                continue
+            if text.startswith("You are Spark Intelligence, observing a live coding session"):
+                # Local memory banks sometimes cache bootstrap prompts (policy/system text).
+                # These are not operator learnings and should not surface as advice.
                 continue
             context_match = self._calculate_context_match(text, context)
 
@@ -3484,7 +3642,7 @@ class SparkAdvisor:
     ) -> List[Advice]:
         """Generate Socratic opportunity prompts for user-facing guidance."""
         try:
-            from .opportunity_scanner import generate_user_opportunities
+            from .opportunity_scanner_adapter import generate_user_opportunities
         except Exception:
             return []
 
@@ -3815,16 +3973,29 @@ class SparkAdvisor:
             for d in distillations[:5]:
                 # Determine advice type label based on distillation type
                 type_label = d.type.value.upper() if hasattr(d.type, 'value') else str(d.type)
+                advisory_quality = {}
+                base_statement = (getattr(d, "refined_statement", "") or d.statement or "").strip()
+                stored_quality = getattr(d, "advisory_quality", None) or {}
+                advice_text = base_statement or d.statement
 
-                # Transform raw statement into advisory-ready text
-                try:
-                    aq = _transform_distillation(d.statement, source="eidos")
-                    if aq.suppressed:
-                        continue  # Skip distillations that fail advisory quality
-                    # Prefer composed advisory text over raw template
-                    advice_text = aq.advisory_text or d.statement
-                except Exception:
-                    advice_text = d.statement
+                # Prefer persisted advisory quality from EIDOS store.
+                if isinstance(stored_quality, dict) and stored_quality:
+                    if stored_quality.get("suppressed"):
+                        continue
+                    if float(stored_quality.get("unified_score", 0.0) or 0.0) < 0.35:
+                        continue
+                    advisory_quality = stored_quality
+                    advice_text = str(stored_quality.get("advisory_text") or advice_text or d.statement)
+                else:
+                    # Fallback for legacy rows without persisted quality metadata.
+                    try:
+                        aq = _transform_distillation(advice_text or d.statement, source="eidos")
+                        if aq.suppressed:
+                            continue  # Skip distillations that fail advisory quality
+                        advice_text = aq.advisory_text or advice_text or d.statement
+                        advisory_quality = aq.to_dict()
+                    except Exception:
+                        advice_text = advice_text or d.statement
 
                 # Add reason from distillation confidence and proven effectiveness
                 reason = f"Confidence: {d.confidence:.0%}"
@@ -3839,7 +4010,7 @@ class SparkAdvisor:
                 # Bridge emotional priority: try exact match on action text,
                 # else try substring match on statement
                 ep = 0.0
-                stmt_lower = (d.statement or "").strip().lower()
+                stmt_lower = (advice_text or d.statement or "").strip().lower()
                 if stmt_lower in priority_map:
                     ep = priority_map[stmt_lower]
                 else:
@@ -3865,6 +4036,7 @@ class SparkAdvisor:
                     context_match=eidos_match,
                     reason=reason,
                     emotional_priority=ep,
+                    advisory_quality=advisory_quality,
                 ))
                 # Usage tracking now handled by meta_ralph outcome feedback loop
                 # (see _apply_outcome_to_cognitive in meta_ralph.py)
@@ -4037,7 +4209,7 @@ class SparkAdvisor:
             from lib.convo_analyzer import get_convo_analyzer
 
             analyzer = get_convo_analyzer()
-            stats = analyzer.get_stats()
+            analyzer.get_stats()
 
             # Surface top DNA patterns as advice
             for dna_key, dna in list(analyzer.dna_patterns.items())[:3]:
@@ -4353,6 +4525,52 @@ class SparkAdvisor:
             )
         ]
 
+    def _get_workflow_advice(
+        self, tool_name: str, context: str
+    ) -> List[Advice]:
+        """Source #13: Workflow evidence from tool failure/recovery patterns (Phase D).
+
+        Reads recent workflow_summary reports from claude/codex/openclaw and
+        converts high-signal items (recovery tools, failure rates) into advisory.
+        """
+        try:
+            from .workflow_evidence import summaries_to_advisory_evidence
+        except ImportError:
+            return []
+
+        try:
+            items = summaries_to_advisory_evidence()
+        except Exception:
+            return []
+
+        advice: List[Advice] = []
+        for item in items:
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            cm = self._calculate_context_match(text, context)
+            # Boost context match for recovery items matching current tool
+            if item.get("signal_type") == "recovery":
+                item_tool = str(item.get("tool_name") or "").lower()
+                if item_tool and item_tool in tool_name.lower():
+                    cm = max(cm, 0.70)
+            advice.append(
+                Advice(
+                    advice_id=self._generate_advice_id(
+                        text[:80],
+                        insight_key=str(item.get("insight_key") or ""),
+                        source="workflow",
+                    ),
+                    insight_key=str(item.get("insight_key") or ""),
+                    text=text,
+                    confidence=float(item.get("confidence") or 0.70),
+                    source="workflow",
+                    context_match=cm,
+                    reason=f"Workflow evidence from {item.get('provider', 'unknown')} ({item.get('signal_type', 'general')})",
+                )
+            )
+        return advice
+
     def _is_metadata_pattern(self, text: str) -> bool:
         """Detect metadata patterns that aren't actionable advice.
 
@@ -4521,6 +4739,7 @@ class SparkAdvisor:
 
     def _should_drop_advice(self, advice: Advice, tool_name: str = "") -> bool:
         text = str(getattr(advice, "text", "") or "").strip()
+        adv_q = getattr(advice, "advisory_quality", None) or {}
         if not text:
             record_quarantine_item(
                 source=str(getattr(advice, "source", "unknown")),
@@ -4532,8 +4751,18 @@ class SparkAdvisor:
                 extras={"tool_name": tool_name},
             )
             return True
+        if self._is_inventory_style_text(text):
+            record_quarantine_item(
+                source=str(getattr(advice, "source", "unknown")),
+                stage="advisor_should_drop",
+                reason="inventory_style",
+                text=text,
+                advisory_quality=adv_q if isinstance(adv_q, dict) else None,
+                advisory_readiness=getattr(advice, "advisory_readiness", None),
+                extras={"tool_name": tool_name},
+            )
+            return True
         # Drop advice suppressed by distillation transformer
-        adv_q = getattr(advice, "advisory_quality", None) or {}
         if isinstance(adv_q, dict) and adv_q.get("suppressed"):
             record_quarantine_item(
                 source=str(getattr(advice, "source", "unknown")),
@@ -4610,11 +4839,33 @@ class SparkAdvisor:
                     reason="context_constraint_state",
                     text=text,
                     advisory_quality=adv_q if isinstance(adv_q, dict) else None,
-                    advisory_readiness=getattr(advice, "advisory_readiness", None),
-                    extras={"tool_name": tool_name},
-                )
-                return True
+                advisory_readiness=getattr(advice, "advisory_readiness", None),
+                extras={"tool_name": tool_name},
+            )
+            return True
         return False
+
+    def _is_inventory_style_text(self, text: str) -> bool:
+        normalized = str(text or "").strip().lower()
+        if not normalized:
+            return False
+        return any(
+            marker in normalized
+            for marker in (
+                "learned insights (from past sessions):",
+                "you are spark intelligence, observing a live coding session",
+                "system inventory (what actually exists",
+                "system inventory (what actually exists — do not reference anything outside this list)",
+                "\n- services:",
+                "cycle summary:",
+                "service inventory",
+                "services:",
+                "<task-notification",
+                "<task-id>",
+                "<status>",
+                "<summary>",
+            )
+        )
 
     # Source quality tiers — normalized 0-1 for additive scoring
     _SOURCE_QUALITY = {
@@ -4632,16 +4883,20 @@ class SparkAdvisor:
         "semantic-hybrid": 0.58,  # Hybrid retrieval
         "semantic": 0.55,         # Semantic retrieval of cognitive insights
         "cognitive": 0.50,        # Standard cognitive insights
-        "bank": 0.40,             # Memory banks (less curated)
+        "bank": 0.35,             # Memory banks (less curated, noisiest source per benchmark)
+        "workflow": 0.82,         # Workflow summaries: tool failures/recoveries (Phase D)
     }
 
     def _rank_score(self, a: Advice) -> float:
         """Compute a relevance score using 3-factor additive model.
 
-        Three independent dimensions:
-          - Relevance (0.45): Is this about what the user is doing right now?
-          - Quality   (0.30): Is this a well-structured, actionable insight?
+        Three independent dimensions (tuned via scoring benchmark 2026-02-22):
+          - Relevance (0.50): Is this about what the user is doing right now?
+          - Quality   (0.25): Is this a well-structured, actionable insight?
           - Trust     (0.25): Has this been proven/validated to work?
+
+        Relevance-heavy weighting reduces noise by ~28% vs equal weighting
+        (benchmark: h_relevance_heavy composite=0.7419 vs i_quality_heavy=0.6053).
 
         Noise penalties applied multiplicatively AFTER the additive blend,
         so garbage still gets crushed to near-zero.
@@ -4656,7 +4911,10 @@ class SparkAdvisor:
         else:
             text_quality = self._score_actionability(a.text)
 
-        source_quality = self._SOURCE_QUALITY.get(a.source, 0.50)
+        source_quality_map = getattr(self, "_SOURCE_BOOST", self._SOURCE_QUALITY)
+        if not isinstance(source_quality_map, dict):
+            source_quality_map = self._SOURCE_QUALITY
+        source_quality = float(source_quality_map.get(a.source, 0.50))
         quality = max(text_quality, source_quality)
 
         # --- Dimension 3: Trust (best of confidence, effectiveness) ---
@@ -4690,12 +4948,35 @@ class SparkAdvisor:
             except Exception:
                 pass
 
+        # Source-level effectiveness from implicit + explicit feedback loop
+        try:
+            from .feedback_effectiveness_cache import get_feedback_cache
+            _fb_eff = get_feedback_cache().get_source_effectiveness(a.source)
+            if _fb_eff >= 0:
+                trust = max(trust, _fb_eff)
+        except Exception:
+            pass
+
         # Default trust when no data: 0.5 (neutral, not penalizing)
         if trust < 0.1:
             trust = 0.50
 
-        # --- Additive blend ---
-        score = (0.45 * relevance) + (0.30 * quality) + (0.25 * trust)
+        # --- Additive blend (relevance-heavy, tuned 2026-02-22) ---
+        score = (0.50 * relevance) + (0.25 * quality) + (0.25 * trust)
+
+        # --- Category boost (demonstrated utility from feedback data) ---
+        try:
+            cat = self._advice_category(a)
+            cat_boost = self._category_boost_from_effectiveness(cat)
+            # Blend with feedback-based category signal
+            from .feedback_effectiveness_cache import get_feedback_cache
+            fb_cat_boost = get_feedback_cache().get_category_boost(cat)
+            # Average existing + feedback-based when both available
+            if fb_cat_boost != 1.0:
+                cat_boost = (cat_boost + fb_cat_boost) / 2.0
+            score *= max(0.9, min(1.2, cat_boost))
+        except Exception:
+            pass
 
         # --- Noise penalties (multiplicative, crush garbage to near-zero) ---
         if self._is_low_signal_struggle_text(a.text):
@@ -4710,6 +4991,66 @@ class SparkAdvisor:
     def _rank_advice(self, advice_list: List[Advice]) -> List[Advice]:
         """Rank advice by relevance, actionability, and effectiveness."""
         return sorted(advice_list, key=self._rank_score, reverse=True)
+
+    def _apply_mind_slot_reserve(self, advice_list: List[Advice], *, max_items: int) -> List[Advice]:
+        """Reserve a bounded number of top slots for strong Mind items."""
+        reserve = max(0, int(MIND_RESERVE_SLOTS or 0))
+        cap = max(0, int(max_items or 0))
+        if reserve <= 0 or cap <= 0:
+            return advice_list
+        if not advice_list:
+            return advice_list
+
+        head = list(advice_list[:cap])
+        if not head:
+            return advice_list
+
+        score_cache: Dict[int, float] = {}
+
+        def _score(item: Advice) -> float:
+            key = id(item)
+            if key not in score_cache:
+                score_cache[key] = float(self._rank_score(item))
+            return score_cache[key]
+
+        qualified_mind = [
+            item
+            for item in advice_list
+            if str(getattr(item, "source", "") or "").lower() == "mind" and _score(item) >= MIND_RESERVE_MIN_RANK
+        ]
+        if not qualified_mind:
+            return advice_list
+
+        current_mind = sum(1 for item in head if str(getattr(item, "source", "") or "").lower() == "mind")
+        target_mind = min(reserve, len(qualified_mind))
+        needed = target_mind - current_mind
+        if needed <= 0:
+            return advice_list
+
+        inserted = {id(item) for item in head}
+        candidates = [item for item in qualified_mind if id(item) not in inserted]
+        if not candidates:
+            return advice_list
+
+        changed = False
+        for candidate in candidates:
+            if needed <= 0:
+                break
+            replace_indexes = [
+                idx
+                for idx, item in enumerate(head)
+                if str(getattr(item, "source", "") or "").lower() != "mind"
+            ]
+            if not replace_indexes:
+                break
+            worst_idx = min(replace_indexes, key=lambda idx: _score(head[idx]))
+            head[worst_idx] = candidate
+            needed -= 1
+            changed = True
+
+        if not changed:
+            return advice_list
+        return self._rank_advice(head)
 
     @staticmethod
     def _build_minimax_rerank_prompt(query: str, candidates: List[Advice], top_k: int) -> str:
@@ -5226,24 +5567,6 @@ Output only JSON with `order` as a list of 0-based indices (descending by releva
         except Exception:
             pass  # Don't break outcome flow if tracking fails
 
-        # Route EIDOS-sourced outcomes back to EIDOS store
-        # This closes the distillation feedback loop — confidence evolves
-        try:
-            if ik and isinstance(ik, str) and ik.startswith("eidos:"):
-                # insight_key format: "eidos:{type}:{id_prefix}"
-                parts = ik.split(":", 2)
-                if len(parts) >= 3:
-                    id_prefix = parts[2]
-                    from .eidos.store import get_store
-                    eidos_store = get_store()
-                    full_id = eidos_store.find_distillation_by_prefix(id_prefix)
-                    if full_id:
-                        eidos_store.record_distillation_usage(
-                            full_id,
-                            helped=(was_helpful is True),
-                        )
-        except Exception:
-            pass  # Don't break outcome flow
 
         # Log outcome
         with open(ADVICE_LOG, "a", encoding="utf-8") as f:

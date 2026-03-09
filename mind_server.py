@@ -17,7 +17,10 @@ server zero-dependency. We can upgrade to embeddings later.
 """
 
 import json
+import hmac
 import os
+import re
+import secrets
 import sqlite3
 import uuid
 from datetime import datetime
@@ -29,6 +32,12 @@ from lib.ports import MIND_PORT
 
 PORT = MIND_PORT
 DB_PATH = Path.home() / ".mind" / "lite" / "memories.db"
+TOKEN_FILE = Path.home() / ".spark" / "mind_server.token"
+_ALLOWED_POST_HOSTS = {
+    f"127.0.0.1:{PORT}",
+    f"localhost:{PORT}",
+    f"[::1]:{PORT}",
+}
 TOKEN = os.environ.get("MIND_TOKEN")
 MAX_BODY_BYTES = int(os.environ.get("MIND_MAX_BODY_BYTES", "262144"))
 MAX_CONTENT_CHARS = int(os.environ.get("MIND_MAX_CONTENT_CHARS", "4000"))
@@ -37,6 +46,84 @@ _FTS_AVAILABLE = None
 _FTS_SCHEMA = None  # legacy | extended
 _FTS_TRIGGERS = None
 _RRF_K = 60
+_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _read_token_file(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return raw if raw else None
+    except Exception:
+        return None
+
+
+def _resolve_token() -> str:
+    if env_token := os.environ.get("MIND_TOKEN"):
+        return env_token.strip()
+
+    existing = _read_token_file(TOKEN_FILE)
+    if existing:
+        return existing
+
+    generated = secrets.token_urlsafe(24)
+    try:
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(TOKEN_FILE), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(generated)
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return generated
+
+
+def _normalize_origin(raw: str) -> str | None:
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if parsed.netloc:
+        return parsed.netloc
+    return None
+
+
+def _is_allowed_origin(headers) -> bool:
+    if headers is None:
+        return False
+    for header_name in ("Origin", "Referer"):
+        raw = headers.get(header_name)
+        if not raw:
+            continue
+        normalized = _normalize_origin(raw)
+        if normalized is None:
+            return False
+        if normalized in _ALLOWED_POST_HOSTS:
+            return True
+        return False
+    host = (headers.get("Host") or "").strip()
+    return host in _ALLOWED_POST_HOSTS
+
+
+def _is_csrf_safe(headers) -> bool:
+    fetch_site = (headers.get("Sec-Fetch-Site") or "").strip().lower() if headers is not None else ""
+    if not fetch_site:
+        return True
+    return fetch_site in {"same-origin", "same-site", "none"}
+
+
+def _is_authorized(headers) -> bool:
+    token = (headers.get("Authorization") or "").strip() if headers is not None else ""
+    return hmac.compare_digest(token, f"Bearer {TOKEN}")
+
+
+TOKEN = _resolve_token()
 
 
 def _ensure_db(conn: sqlite3.Connection):
@@ -69,6 +156,15 @@ def _score(content: str, tokens):
     return sum(c.count(t) for t in tokens)
 
 
+def _safe_sql_identifier(name: str) -> str | None:
+    ident = str(name or "").strip()
+    if not ident:
+        return None
+    if _SQL_IDENTIFIER_RE.fullmatch(ident) is None:
+        return None
+    return ident
+
+
 def _ensure_fts(conn: sqlite3.Connection) -> bool:
     global _FTS_AVAILABLE, _FTS_SCHEMA, _FTS_TRIGGERS
     if _FTS_AVAILABLE is False:
@@ -92,8 +188,11 @@ def _ensure_fts(conn: sqlite3.Connection) -> bool:
         ).fetchall()
         if triggers:
             for name, in triggers:
+                safe_name = _safe_sql_identifier(name)
+                if not safe_name:
+                    continue
                 try:
-                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    conn.execute(f'DROP TRIGGER IF EXISTS "{safe_name}"')
                 except Exception:
                     pass
             _FTS_TRIGGERS = False
@@ -217,11 +316,14 @@ class Handler(BaseHTTPRequestHandler):
         if not allow_remote and remote not in {'127.0.0.1', '::1'}:
             return self._json(403, {'error': 'remote_post_forbidden'})
 
-        # Optional auth: if MIND_TOKEN is set, require Authorization: Bearer <token>
-        if TOKEN:
-            auth = (self.headers.get("Authorization") or "").strip()
-            if auth != f"Bearer {TOKEN}":
-                return self._json(401, {"error": "unauthorized"})
+        if not _is_allowed_origin(self.headers):
+            return self._json(403, {'error': 'origin_not_allowed'})
+
+        if not _is_csrf_safe(self.headers):
+            return self._json(403, {'error': 'cross-site post blocked'})
+
+        if not _is_authorized(self.headers):
+            return self._json(401, {"error": "unauthorized"})
 
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length > MAX_BODY_BYTES:

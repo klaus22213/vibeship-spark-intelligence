@@ -15,11 +15,13 @@ import re
 import sqlite3
 import hashlib
 import difflib
+import sys
 import time
 from array import array
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from lib.config_authority import env_bool, env_float, resolve_section
 from lib.embeddings import embed_texts
 
 DB_PATH = Path.home() / ".spark" / "memory_store.sqlite"
@@ -27,24 +29,48 @@ _FTS_AVAILABLE: Optional[bool] = None
 TUNEABLES_FILE = Path.home() / ".spark" / "tuneables.json"
 
 # Phase 2: patchified (chunked) memory storage
-PATCHIFIED_ENABLED = os.getenv("SPARK_MEMORY_PATCHIFIED", "0") == "1"
+PATCHIFIED_ENABLED = False
 
 # Phase 2: delta memory compaction (store updates as deltas when near-duplicate)
-DELTAS_ENABLED = os.getenv("SPARK_MEMORY_DELTAS", "0") == "1"
-try:
-    DELTA_MIN_SIMILARITY = float(os.getenv("SPARK_MEMORY_DELTA_MIN_SIM", "0.86"))
-except Exception:
-    DELTA_MIN_SIMILARITY = 0.86
+DELTAS_ENABLED = False
+DELTA_MIN_SIMILARITY = 0.86
 DELTAS_WINDOW_DAYS = 30
 
+PATCH_MAX_CHARS = 600
+PATCH_MIN_CHARS = 120
+
+
+def _load_memory_deltas_config() -> None:
+    global PATCHIFIED_ENABLED, DELTAS_ENABLED, DELTA_MIN_SIMILARITY
+    global PATCH_MAX_CHARS, PATCH_MIN_CHARS
+    try:
+        from lib.config_authority import resolve_section, env_bool, env_float, env_int
+        cfg = resolve_section(
+            "memory_deltas",
+            env_overrides={
+                "patchified_enabled": env_bool("SPARK_MEMORY_PATCHIFIED"),
+                "deltas_enabled": env_bool("SPARK_MEMORY_DELTAS"),
+                "delta_min_similarity": env_float("SPARK_MEMORY_DELTA_MIN_SIM"),
+                "patch_max_chars": env_int("SPARK_MEMORY_PATCH_MAX_CHARS"),
+                "patch_min_chars": env_int("SPARK_MEMORY_PATCH_MIN_CHARS"),
+            },
+        ).data
+        PATCHIFIED_ENABLED = bool(cfg.get("patchified_enabled", False))
+        DELTAS_ENABLED = bool(cfg.get("deltas_enabled", False))
+        DELTA_MIN_SIMILARITY = float(cfg.get("delta_min_similarity", 0.86))
+        PATCH_MAX_CHARS = int(cfg.get("patch_max_chars", 600))
+        PATCH_MIN_CHARS = int(cfg.get("patch_min_chars", 120))
+    except Exception:
+        pass
+
+
+_load_memory_deltas_config()
+
 try:
-    PATCH_MAX_CHARS = max(120, min(2000, int(os.getenv("SPARK_MEMORY_PATCH_MAX_CHARS", "600") or 600)))
+    from lib.tuneables_reload import register_reload
+    register_reload("memory_deltas", lambda _s: _load_memory_deltas_config(), "memory_store.reload.deltas")
 except Exception:
-    PATCH_MAX_CHARS = 600
-try:
-    PATCH_MIN_CHARS = max(40, min(400, int(os.getenv("SPARK_MEMORY_PATCH_MIN_CHARS", "120") or 120)))
-except Exception:
-    PATCH_MIN_CHARS = 120
+    pass
 
 MEMORY_EMOTION_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
@@ -66,10 +92,21 @@ _MEMORY_LEARNING_CFG_MTIME: Optional[float] = None
 MEMORY_RETRIEVAL_GUARD_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
     "base_score_floor": 0.22,
-    "max_total_boost": 0.42,
+    "max_total_boost": 1.0,
 }
 _MEMORY_RETRIEVAL_GUARD_CFG_CACHE: Dict[str, Any] = dict(MEMORY_RETRIEVAL_GUARD_DEFAULTS)
 _MEMORY_RETRIEVAL_GUARD_CFG_MTIME: Optional[float] = None
+
+
+def _tuneables_read_allowed() -> bool:
+    if "pytest" not in sys.modules:
+        return True
+    if str(os.environ.get("SPARK_TEST_ALLOW_HOME_TUNEABLES", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        return TUNEABLES_FILE.resolve() != (Path.home() / ".spark" / "tuneables.json").resolve()
+    except Exception:
+        return False
 
 
 def _safe_bool(value: Any, default: bool) -> bool:
@@ -97,7 +134,7 @@ def _load_memory_emotion_config(*, force: bool = False) -> Dict[str, Any]:
 
     current_mtime: Optional[float] = None
     try:
-        if TUNEABLES_FILE.exists():
+        if TUNEABLES_FILE.exists() and _tuneables_read_allowed():
             current_mtime = float(TUNEABLES_FILE.stat().st_mtime)
     except Exception:
         current_mtime = None
@@ -106,32 +143,29 @@ def _load_memory_emotion_config(*, force: bool = False) -> Dict[str, Any]:
         return dict(_MEMORY_EMOTION_CFG_CACHE)
 
     cfg = dict(MEMORY_EMOTION_DEFAULTS)
-    try:
-        if TUNEABLES_FILE.exists():
-            payload = json.loads(TUNEABLES_FILE.read_text(encoding="utf-8-sig"))
-            section = payload.get("memory_emotion") if isinstance(payload, dict) else None
-            if isinstance(section, dict):
-                cfg["enabled"] = _safe_bool(section.get("enabled"), cfg["enabled"])
-                cfg["retrieval_state_match_weight"] = _safe_float(
-                    section.get("retrieval_state_match_weight"),
-                    cfg["retrieval_state_match_weight"],
-                )
-                cfg["retrieval_min_state_similarity"] = _safe_float(
-                    section.get("retrieval_min_state_similarity"),
-                    cfg["retrieval_min_state_similarity"],
-                )
-    except Exception:
-        pass
-
-    env_enabled = os.getenv("SPARK_MEMORY_EMOTION_ENABLED")
-    if env_enabled is not None:
-        cfg["enabled"] = _safe_bool(env_enabled, cfg["enabled"])
-    env_weight = os.getenv("SPARK_MEMORY_EMOTION_WEIGHT")
-    if env_weight is not None:
-        cfg["retrieval_state_match_weight"] = _safe_float(env_weight, cfg["retrieval_state_match_weight"])
-    env_min_sim = os.getenv("SPARK_MEMORY_EMOTION_MIN_SIM")
-    if env_min_sim is not None:
-        cfg["retrieval_min_state_similarity"] = _safe_float(env_min_sim, cfg["retrieval_min_state_similarity"])
+    if not _tuneables_read_allowed():
+        _MEMORY_EMOTION_CFG_CACHE.update(cfg)
+        _MEMORY_EMOTION_CFG_MTIME = current_mtime
+        return dict(cfg)
+    runtime_path = TUNEABLES_FILE
+    resolved = resolve_section(
+        "memory_emotion",
+        runtime_path=runtime_path,
+        env_overrides={
+            "enabled": env_bool("SPARK_MEMORY_EMOTION_ENABLED"),
+            "retrieval_state_match_weight": env_float("SPARK_MEMORY_EMOTION_WEIGHT", lo=0.0, hi=1.0),
+            "retrieval_min_state_similarity": env_float("SPARK_MEMORY_EMOTION_MIN_SIM", lo=0.0, hi=1.0),
+        },
+    ).data
+    cfg["enabled"] = _safe_bool(resolved.get("enabled"), cfg["enabled"])
+    cfg["retrieval_state_match_weight"] = _safe_float(
+        resolved.get("retrieval_state_match_weight"),
+        cfg["retrieval_state_match_weight"],
+    )
+    cfg["retrieval_min_state_similarity"] = _safe_float(
+        resolved.get("retrieval_min_state_similarity"),
+        cfg["retrieval_min_state_similarity"],
+    )
 
     cfg["retrieval_state_match_weight"] = max(0.0, float(cfg["retrieval_state_match_weight"]))
     cfg["retrieval_min_state_similarity"] = _clamp01(cfg["retrieval_min_state_similarity"])
@@ -147,7 +181,7 @@ def _load_memory_learning_config(*, force: bool = False) -> Dict[str, Any]:
 
     current_mtime: Optional[float] = None
     try:
-        if TUNEABLES_FILE.exists():
+        if TUNEABLES_FILE.exists() and _tuneables_read_allowed():
             current_mtime = float(TUNEABLES_FILE.stat().st_mtime)
     except Exception:
         current_mtime = None
@@ -156,33 +190,32 @@ def _load_memory_learning_config(*, force: bool = False) -> Dict[str, Any]:
         return dict(_MEMORY_LEARNING_CFG_CACHE)
 
     cfg = dict(MEMORY_LEARNING_DEFAULTS)
-    try:
-        if TUNEABLES_FILE.exists():
-            payload = json.loads(TUNEABLES_FILE.read_text(encoding="utf-8-sig"))
-            section = payload.get("memory_learning") if isinstance(payload, dict) else None
-            if isinstance(section, dict):
-                cfg["enabled"] = _safe_bool(section.get("enabled"), cfg["enabled"])
-                cfg["retrieval_learning_weight"] = _safe_float(
-                    section.get("retrieval_learning_weight"),
-                    cfg["retrieval_learning_weight"],
-                )
-                cfg["retrieval_min_learning_signal"] = _safe_float(
-                    section.get("retrieval_min_learning_signal"),
-                    cfg["retrieval_min_learning_signal"],
-                )
-                cfg["calm_mode_bonus"] = _safe_float(
-                    section.get("calm_mode_bonus"),
-                    cfg["calm_mode_bonus"],
-                )
-    except Exception:
-        pass
-
-    env_enabled = os.getenv("SPARK_MEMORY_LEARNING_ENABLED")
-    if env_enabled is not None:
-        cfg["enabled"] = _safe_bool(env_enabled, cfg["enabled"])
-    env_weight = os.getenv("SPARK_MEMORY_LEARNING_WEIGHT")
-    if env_weight is not None:
-        cfg["retrieval_learning_weight"] = _safe_float(env_weight, cfg["retrieval_learning_weight"])
+    runtime_path = (
+        TUNEABLES_FILE
+        if _tuneables_read_allowed()
+        else (Path.home() / ".spark" / "__disabled_tuneables_runtime__.json")
+    )
+    resolved = resolve_section(
+        "memory_learning",
+        runtime_path=runtime_path,
+        env_overrides={
+            "enabled": env_bool("SPARK_MEMORY_LEARNING_ENABLED"),
+            "retrieval_learning_weight": env_float("SPARK_MEMORY_LEARNING_WEIGHT", lo=0.0, hi=1.0),
+        },
+    ).data
+    cfg["enabled"] = _safe_bool(resolved.get("enabled"), cfg["enabled"])
+    cfg["retrieval_learning_weight"] = _safe_float(
+        resolved.get("retrieval_learning_weight"),
+        cfg["retrieval_learning_weight"],
+    )
+    cfg["retrieval_min_learning_signal"] = _safe_float(
+        resolved.get("retrieval_min_learning_signal"),
+        cfg["retrieval_min_learning_signal"],
+    )
+    cfg["calm_mode_bonus"] = _safe_float(
+        resolved.get("calm_mode_bonus"),
+        cfg["calm_mode_bonus"],
+    )
 
     cfg["retrieval_learning_weight"] = max(0.0, float(cfg["retrieval_learning_weight"]))
     cfg["retrieval_min_learning_signal"] = _clamp01(cfg["retrieval_min_learning_signal"])
@@ -199,7 +232,7 @@ def _load_memory_retrieval_guard_config(*, force: bool = False) -> Dict[str, Any
 
     current_mtime: Optional[float] = None
     try:
-        if TUNEABLES_FILE.exists():
+        if TUNEABLES_FILE.exists() and _tuneables_read_allowed():
             current_mtime = float(TUNEABLES_FILE.stat().st_mtime)
     except Exception:
         current_mtime = None
@@ -208,20 +241,27 @@ def _load_memory_retrieval_guard_config(*, force: bool = False) -> Dict[str, Any
         return dict(_MEMORY_RETRIEVAL_GUARD_CFG_CACHE)
 
     cfg = dict(MEMORY_RETRIEVAL_GUARD_DEFAULTS)
-    try:
-        if TUNEABLES_FILE.exists():
-            payload = json.loads(TUNEABLES_FILE.read_text(encoding="utf-8-sig"))
-            section = payload.get("memory_retrieval_guard") if isinstance(payload, dict) else None
-            if isinstance(section, dict):
-                cfg["enabled"] = _safe_bool(section.get("enabled"), cfg["enabled"])
-                cfg["base_score_floor"] = _safe_float(section.get("base_score_floor"), cfg["base_score_floor"])
-                cfg["max_total_boost"] = _safe_float(section.get("max_total_boost"), cfg["max_total_boost"])
-    except Exception:
-        pass
-
-    env_enabled = os.getenv("SPARK_MEMORY_RETRIEVAL_GUARD_ENABLED")
-    if env_enabled is not None:
-        cfg["enabled"] = _safe_bool(env_enabled, cfg["enabled"])
+    runtime_path = (
+        TUNEABLES_FILE
+        if _tuneables_read_allowed()
+        else (Path.home() / ".spark" / "__disabled_tuneables_runtime__.json")
+    )
+    resolved = resolve_section(
+        "memory_retrieval_guard",
+        runtime_path=runtime_path,
+        env_overrides={
+            "enabled": env_bool("SPARK_MEMORY_RETRIEVAL_GUARD_ENABLED"),
+        },
+    ).data
+    cfg["enabled"] = _safe_bool(resolved.get("enabled"), cfg["enabled"])
+    cfg["base_score_floor"] = _safe_float(
+        resolved.get("base_score_floor"),
+        cfg["base_score_floor"],
+    )
+    cfg["max_total_boost"] = _safe_float(
+        resolved.get("max_total_boost"),
+        cfg["max_total_boost"],
+    )
 
     cfg["base_score_floor"] = _clamp01(cfg["base_score_floor"])
     cfg["max_total_boost"] = max(0.0, float(cfg["max_total_boost"]))
@@ -898,10 +938,18 @@ def _fetch_vectors(conn: sqlite3.Connection, ids: Iterable[str]) -> Dict[str, Li
     id_list = [i for i in ids if i]
     if not id_list:
         return {}
-    placeholders = ",".join("?" for _ in id_list)
+    conn.execute("DROP TABLE IF EXISTS _tmp_memory_ids")
+    conn.execute("CREATE TEMP TABLE _tmp_memory_ids (memory_id TEXT PRIMARY KEY)")
+    conn.executemany(
+        "INSERT OR IGNORE INTO _tmp_memory_ids(memory_id) VALUES (?)",
+        [(memory_id,) for memory_id in id_list],
+    )
     rows = conn.execute(
-        f"SELECT memory_id, vector FROM memories_vec WHERE memory_id IN ({placeholders})",
-        id_list,
+        """
+        SELECT v.memory_id, v.vector
+        FROM memories_vec v
+        JOIN _tmp_memory_ids t ON t.memory_id = v.memory_id
+        """,
     ).fetchall()
     out: Dict[str, List[float]] = {}
     for r in rows:
@@ -957,15 +1005,24 @@ def purge_telemetry_memories(
         if not to_delete or dry_run:
             return {"removed": len(to_delete), "preview": preview, "dry_run": dry_run}
 
+        conn.execute("DROP TABLE IF EXISTS _tmp_memory_ids")
+        conn.execute("CREATE TEMP TABLE _tmp_memory_ids (memory_id TEXT PRIMARY KEY)")
         for chunk in _chunked(to_delete, 200):
-            placeholders = ",".join("?" for _ in chunk)
-            conn.execute(f"DELETE FROM memories WHERE memory_id IN ({placeholders})", chunk)
+            conn.execute("DELETE FROM _tmp_memory_ids")
+            conn.executemany(
+                "INSERT OR IGNORE INTO _tmp_memory_ids(memory_id) VALUES (?)",
+                [(memory_id,) for memory_id in chunk],
+            )
+            conn.execute("DELETE FROM memories WHERE memory_id IN (SELECT memory_id FROM _tmp_memory_ids)")
             if _ensure_fts(conn):
-                conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({placeholders})", chunk)
-            conn.execute(f"DELETE FROM memories_vec WHERE memory_id IN ({placeholders})", chunk)
+                conn.execute("DELETE FROM memories_fts WHERE memory_id IN (SELECT memory_id FROM _tmp_memory_ids)")
+            conn.execute("DELETE FROM memories_vec WHERE memory_id IN (SELECT memory_id FROM _tmp_memory_ids)")
             conn.execute(
-                f"DELETE FROM memory_edges WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})",
-                chunk + chunk,
+                """
+                DELETE FROM memory_edges
+                WHERE source_id IN (SELECT memory_id FROM _tmp_memory_ids)
+                   OR target_id IN (SELECT memory_id FROM _tmp_memory_ids)
+                """,
             )
         conn.commit()
         return {"removed": len(to_delete), "preview": preview, "dry_run": dry_run}
@@ -1003,24 +1060,32 @@ def retrieve(
             fts_query = _build_fts_query(q)
             if not fts_query:
                 return []
-            params: List[Any] = [fts_query]
-            where = "memories_fts MATCH ?"
             if project_key:
-                where += " AND (m.scope = 'global' OR m.project_key = ?)"
-                params.append(project_key)
-            params.append(max(10, int(candidate_limit)))
-            rows = conn.execute(
-                f"""
-                SELECT m.memory_id, m.content, m.scope, m.project_key, m.category, m.meta,
-                       bm25(memories_fts) AS bm25
-                FROM memories_fts
-                JOIN memories m ON m.memory_id = memories_fts.memory_id
-                WHERE {where}
-                ORDER BY bm25
-                LIMIT ?;
-                """,
-                params,
-            ).fetchall()
+                rows = conn.execute(
+                    """
+                    SELECT m.memory_id, m.content, m.scope, m.project_key, m.category, m.meta,
+                           bm25(memories_fts) AS bm25
+                    FROM memories_fts
+                    JOIN memories m ON m.memory_id = memories_fts.memory_id
+                    WHERE memories_fts MATCH ? AND (m.scope = 'global' OR m.project_key = ?)
+                    ORDER BY bm25
+                    LIMIT ?;
+                    """,
+                    [fts_query, project_key, max(10, int(candidate_limit))],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.memory_id, m.content, m.scope, m.project_key, m.category, m.meta,
+                           bm25(memories_fts) AS bm25
+                    FROM memories_fts
+                    JOIN memories m ON m.memory_id = memories_fts.memory_id
+                    WHERE memories_fts MATCH ?
+                    ORDER BY bm25
+                    LIMIT ?;
+                    """,
+                    [fts_query, max(10, int(candidate_limit))],
+                ).fetchall()
 
             for r in rows:
                 content = r["content"] or ""
@@ -1123,10 +1188,9 @@ def retrieve(
                     state_boost = state_weight * state_match
 
                     eligible = True
-                    if guard_enabled and float(it.get("base_score") or 0.0) < base_floor:
-                        eligible = False
                     if guard_enabled and (float(it.get("total_context_boost") or 0.0) + state_boost) > max_total_boost:
-                        state_boost = max(0.0, max_total_boost - float(it.get("total_context_boost") or 0.0))
+                        remaining = max(0.0, max_total_boost - float(it.get("total_context_boost") or 0.0))
+                        state_boost = min(state_boost, remaining * max(0.0, state_match))
 
                     if state_boost > 0.0 and eligible:
                         it["score"] += state_boost
@@ -1200,16 +1264,20 @@ def retrieve(
         if not seed_ids:
             return items[:want]
 
-        placeholders = ",".join("?" for _ in seed_ids)
+        conn.execute("DROP TABLE IF EXISTS _tmp_seed_ids")
+        conn.execute("CREATE TEMP TABLE _tmp_seed_ids (memory_id TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT OR IGNORE INTO _tmp_seed_ids(memory_id) VALUES (?)",
+            [(memory_id,) for memory_id in seed_ids],
+        )
         edge_rows = conn.execute(
-            f"""
+            """
             SELECT source_id, target_id, weight, reason
             FROM memory_edges
-            WHERE source_id IN ({placeholders})
+            WHERE source_id IN (SELECT memory_id FROM _tmp_seed_ids)
             ORDER BY weight DESC
             LIMIT 25;
             """,
-            seed_ids,
         ).fetchall()
 
         edge_targets = []
@@ -1224,14 +1292,18 @@ def retrieve(
         if not target_ids:
             return items[:want]
 
-        placeholders = ",".join("?" for _ in target_ids)
+        conn.execute("DROP TABLE IF EXISTS _tmp_target_ids")
+        conn.execute("CREATE TEMP TABLE _tmp_target_ids (memory_id TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT OR IGNORE INTO _tmp_target_ids(memory_id) VALUES (?)",
+            [(memory_id,) for memory_id in target_ids],
+        )
         rows = conn.execute(
-            f"""
+            """
             SELECT memory_id, content, scope, project_key, category, meta
             FROM memories
-            WHERE memory_id IN ({placeholders});
+            WHERE memory_id IN (SELECT memory_id FROM _tmp_target_ids);
             """,
-            target_ids,
         ).fetchall()
         row_map = {r["memory_id"]: r for r in rows}
 
@@ -1274,3 +1346,23 @@ def retrieve(
         return items[:want]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Hot-reload registration
+# ---------------------------------------------------------------------------
+
+def _reload_memory_store_from(_cfg) -> None:
+    """Hot-reload callback — force-refresh all 3 config caches."""
+    _load_memory_emotion_config(force=True)
+    _load_memory_learning_config(force=True)
+    _load_memory_retrieval_guard_config(force=True)
+
+
+try:
+    from .tuneables_reload import register_reload as _ms_register
+    _ms_register("memory_emotion", _reload_memory_store_from, label="memory_store.reload.emotion")
+    _ms_register("memory_learning", _reload_memory_store_from, label="memory_store.reload.learning")
+    _ms_register("memory_retrieval_guard", _reload_memory_store_from, label="memory_store.reload.guard")
+except Exception:
+    pass

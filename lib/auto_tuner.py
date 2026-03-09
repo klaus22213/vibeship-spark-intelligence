@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 SPARK_DIR = Path.home() / ".spark"
 TUNEABLES_PATH = SPARK_DIR / "tuneables.json"
@@ -107,6 +107,53 @@ class TuneRecommendation:
     impact: str = "medium"
 
 
+def _llm_area_policy_autotuner_recommend(health: "SystemHealth", tuneables: dict) -> List[TuneRecommendation]:
+    """LLM area: generate additional LLM-informed tuning recommendations.
+
+    When disabled (default), returns empty list.
+    """
+    try:
+        import json as _json
+
+        from .llm_area_prompts import format_prompt
+        from .llm_dispatch import llm_area_call
+
+        health_summary = {
+            "advice_action_rate": getattr(health, "advice_action_rate", 0),
+            "cognitive_growth": getattr(health, "cognitive_growth", 0),
+            "feedback_loop_closure": getattr(health, "feedback_loop_closure", 0),
+            "total_advice_given": getattr(health, "total_advice_given", 0),
+        }
+        prompt = format_prompt(
+            "policy_autotuner_recommend",
+            health=str(health_summary),
+            current_config=str({k: v for k, v in tuneables.items() if k in ("advisor", "meta_ralph", "promotion")}),
+        )
+        result = llm_area_call("policy_autotuner_recommend", prompt, fallback="")
+        if result.used_llm and result.text:
+            try:
+                data = _json.loads(result.text)
+                if isinstance(data, dict) and data.get("recommendations"):
+                    recs = []
+                    for rec in data["recommendations"][:3]:
+                        if isinstance(rec, dict) and rec.get("section") and rec.get("key"):
+                            recs.append(TuneRecommendation(
+                                section=str(rec["section"]),
+                                key=str(rec["key"]),
+                                current_value=rec.get("current", None),
+                                recommended_value=rec.get("recommended", None),
+                                reason=str(rec.get("reason", "LLM recommendation")),
+                                confidence=float(rec.get("confidence", 0.4)),
+                                impact=str(rec.get("impact", "low")),
+                            ))
+                    return recs
+            except (ValueError, TypeError):
+                pass
+        return []
+    except Exception:
+        return []
+
+
 def _values_equal(left: Any, right: Any) -> bool:
     """Best-effort equality for tune values with float tolerance."""
     try:
@@ -168,14 +215,46 @@ class AutoTuner:
     # How far from the "ideal" boost a source must be before we adjust
     TOLERANCE = 0.05
 
-    # Boost floor and ceiling
-    BOOST_MIN = 0.2
-    BOOST_MAX = 2.0
+    # Boost floor and ceiling (defaults; overridden by tuneable min_boost/max_boost)
+    # Tightened in Batch 5: prevent over-dampening (was 0.2) and runaway amplification (was 3.0)
+    BOOST_MIN = 0.8
+    BOOST_MAX = 1.1
 
     def __init__(self, tuneables_path: Path = TUNEABLES_PATH):
         self.tuneables_path = tuneables_path
         self._tuneables = _read_json(tuneables_path)
         self._config = self._tuneables.get("auto_tuner", {})
+        # Read tuneable bounds if present
+        try:
+            self.BOOST_MIN = max(0.0, float(self._config.get("min_boost", self.BOOST_MIN)))
+            self.BOOST_MAX = max(self.BOOST_MIN + 0.1, float(self._config.get("max_boost", self.BOOST_MAX)))
+        except (TypeError, ValueError):
+            pass
+        # Clamp any legacy out-of-bounds boosts immediately on load
+        self._clamp_existing_boosts()
+
+    def _clamp_existing_boosts(self) -> None:
+        """Clamp all stored boosts to [BOOST_MIN, BOOST_MAX] and persist if changed."""
+        boosts = self._config.get("source_boosts", {})
+        if not boosts:
+            return
+        changed = False
+        for src, val in list(boosts.items()):
+            try:
+                fval = float(val)
+                clamped = max(self.BOOST_MIN, min(self.BOOST_MAX, fval))
+                if clamped != fval:
+                    boosts[src] = round(clamped, 3)
+                    changed = True
+            except (TypeError, ValueError):
+                continue
+        if changed:
+            try:
+                self._config["source_boosts"] = boosts
+                self._tuneables["auto_tuner"] = self._config
+                _write_json_atomic(self.tuneables_path, self._tuneables)
+            except Exception:
+                pass
 
     @property
     def enabled(self) -> bool:
@@ -345,7 +424,7 @@ class AutoTuner:
 
         # --- Meta-Ralph quality threshold ---
         mr_cfg = tuneables.get("meta_ralph", {})
-        current_qt = int(mr_cfg.get("quality_threshold", 4))
+        current_qt = float(mr_cfg.get("quality_threshold", 4))
         if health.feedback_loop_closure < 0.3 and health.cognitive_growth > 50:
             recs.append(TuneRecommendation(
                 section="meta_ralph", key="quality_threshold",
@@ -353,6 +432,10 @@ class AutoTuner:
                 reason=f"Low feedback closure ({health.feedback_loop_closure:.0%}) with many insights — raise quality bar",
                 confidence=0.5, impact="medium",
             ))
+
+        # LLM area: policy_autotuner_recommend — generate additional LLM-informed recs
+        llm_recs = _llm_area_policy_autotuner_recommend(health, tuneables)
+        recs.extend(llm_recs)
 
         return recs
 
@@ -483,6 +566,7 @@ class AutoTuner:
         # Read effectiveness data
         by_source = self.get_effectiveness_data()
         current_boosts = self._config.get("source_boosts", {})
+        # NOTE: Out-of-bounds boosts are already clamped on __init__ load.
 
         # Compute global average effectiveness (weighted by sample count)
         total_helpful = sum(s.get("helpful", 0) for s in by_source.values())

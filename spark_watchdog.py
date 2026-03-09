@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: S603,S607
 """Lightweight Spark watchdog: restarts critical workers and warns on queue growth."""
 
 from __future__ import annotations
@@ -8,27 +9,25 @@ import json
 import os
 import subprocess
 import sys
-import time
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 from urllib import request
 
 from lib.ports import (
-    DASHBOARD_STATUS_URL,
-    META_RALPH_HEALTH_URL,
+    MIND_HEALTH_URL,
     PULSE_DOCS_URL,
     PULSE_UI_URL,
     SPARKD_HEALTH_URL,
 )
-
 
 SPARK_DIR = Path(__file__).resolve().parent
 LOG_DIR = Path.home() / ".spark" / "logs"
 STATE_FILE = Path.home() / ".spark" / "watchdog_state.json"
 PID_FILE = Path.home() / ".spark" / "pids" / "watchdog.pid"
 PLUGIN_ONLY_SENTINEL = Path.home() / ".spark" / "plugin_only_mode"
-PLUGIN_ONLY_SKIP_RESTARTS = {"bridge_worker", "dashboard", "meta_ralph", "pulse"}
+PLUGIN_ONLY_SKIP_RESTARTS = {"bridge_worker", "pulse"}
 
 # OpenClaw integration: keep the OpenClaw tailer alive whenever OpenClaw Gateway is running.
 # (Does not require core ownership; safe to run in plugin-only mode.)
@@ -36,6 +35,23 @@ OPENCLAW_GW_KEYWORDS = ["openclaw.mjs gateway", "openclaw gateway"]
 
 LOG_MAX_BYTES = int(os.environ.get("SPARK_LOG_MAX_BYTES", "10485760"))
 LOG_BACKUPS = int(os.environ.get("SPARK_LOG_BACKUPS", "5"))
+
+
+def _is_watchdog_process_command(cmd: str) -> bool:
+    """Best-effort watchdog process matcher that avoids shell wrapper false positives."""
+    cmd_l = (cmd or "").lower()
+    if not cmd_l:
+        return False
+    # Ignore shell wrappers that *mention* watchdog in an inline command string.
+    if "powershell" in cmd_l and "-command" in cmd_l:
+        return False
+    if "cmd.exe" in cmd_l and "/c" in cmd_l and "spark_watchdog.py" in cmd_l:
+        return False
+    return (
+        "-m spark_watchdog" in cmd_l
+        or "spark_watchdog.py" in cmd_l
+        or "scripts/watchdog.py" in cmd_l
+    )
 
 
 def _check_single_instance() -> bool:
@@ -49,11 +65,7 @@ def _check_single_instance() -> bool:
         for pid, cmd in snapshot:
             if pid == os.getpid():
                 continue
-            if (
-                "-m spark_watchdog" in cmd
-                or "spark_watchdog.py" in cmd
-                or "scripts/watchdog.py" in cmd
-            ):
+            if _is_watchdog_process_command(cmd):
                 return False
     except Exception:
         # Fall back to PID file heuristics below.
@@ -64,11 +76,7 @@ def _check_single_instance() -> bool:
         for spid, cmd in snapshot:
             if spid != pid:
                 continue
-            if (
-                "-m spark_watchdog" in cmd
-                or "spark_watchdog.py" in cmd
-                or "scripts/watchdog.py" in cmd
-            ):
+            if _is_watchdog_process_command(cmd):
                 return True
         return False
 
@@ -326,10 +334,10 @@ def _start_process(
         if os.name == "nt":
             # CREATE_NO_WINDOW (0x08000000) prevents console windows from opening
             # DETACHED_PROCESS alone is NOT enough on Windows
-            CREATE_NO_WINDOW = 0x08000000
+            create_no_window = 0x08000000
             creationflags = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | CREATE_NO_WINDOW
+                | create_no_window
             )
         with open(log_path, "a", encoding="utf-8", errors="replace") as log_f:
             subprocess.Popen(
@@ -412,8 +420,8 @@ def _record_restart(state: dict, service: str) -> None:
 
 def _queue_counts() -> tuple[int, int]:
     sys.path.insert(0, str(SPARK_DIR))
-    from lib.queue import count_events
     from lib.pattern_detection.worker import get_pattern_backlog
+    from lib.queue import count_events
 
     return count_events(), get_pattern_backlog()
 
@@ -448,11 +456,7 @@ def _restart_allowed(service: str, plugin_only_mode: bool) -> bool:
 def _env_disabled(service: str) -> bool:
     """Allow operators to disable watchdog management for specific services."""
     v = None
-    if service == "meta_ralph":
-        v = os.environ.get("SPARK_NO_META_RALPH")
-    elif service == "dashboard":
-        v = os.environ.get("SPARK_NO_DASHBOARD")
-    elif service == "pulse":
+    if service == "pulse":
         v = os.environ.get("SPARK_NO_PULSE")
     elif service == "sparkd":
         v = os.environ.get("SPARK_NO_SPARKD")
@@ -460,6 +464,8 @@ def _env_disabled(service: str) -> bool:
         v = os.environ.get("SPARK_NO_BRIDGE_WORKER")
     elif service == "scheduler":
         v = os.environ.get("SPARK_NO_SCHEDULER")
+    elif service == "mind":
+        v = os.environ.get("SPARK_NO_MIND")
     elif service == "openclaw_tailer":
         v = os.environ.get("SPARK_NO_OPENCLAW_TAILER")
     if v is None:
@@ -532,6 +538,24 @@ def main() -> None:
                 failures[name] = int(failures.get(name, 0)) + 1
             return failures.get(name, 0)
 
+        # mind
+        manage_mind = _restart_allowed("mind", plugin_only_mode) and not _env_disabled("mind")
+        mind_ok = _http_ok(MIND_HEALTH_URL, timeout=3.0)
+        mind_fail = _bump_fail("mind", mind_ok or not manage_mind)
+        if manage_mind and (not mind_ok):
+            mind_pids = _find_pids_by_any_keywords(
+                [["mind_server.py"], ["lite_tier"], ["mind.serve"]],
+                snapshot,
+            )
+            if mind_pids and mind_fail < args.fail_threshold:
+                _log(f"mind unhealthy (fail {mind_fail}/{args.fail_threshold}) but process exists")
+            elif not args.no_restart and _can_restart(state, "mind"):
+                if mind_pids:
+                    _terminate_pids(mind_pids)
+                if _start_process("mind", [sys.executable, str(SPARK_DIR / "mind_server.py")]):
+                    _record_restart(state, "mind")
+                    failures["mind"] = 0
+
         # sparkd
         manage_sparkd = _restart_allowed("sparkd", plugin_only_mode) and not _env_disabled("sparkd")
         sparkd_ok = _http_ok(SPARKD_HEALTH_URL)
@@ -553,24 +577,6 @@ def main() -> None:
                     _record_restart(state, "sparkd")
                     failures["sparkd"] = 0
 
-        # dashboard
-        manage_dashboard = _restart_allowed("dashboard", plugin_only_mode) and not _env_disabled("dashboard")
-        dash_ok = _http_ok(DASHBOARD_STATUS_URL)
-        dash_fail = _bump_fail("dashboard", dash_ok or not manage_dashboard)
-        if manage_dashboard and (not dash_ok):
-            dash_pids = _find_pids_by_any_keywords(
-                [["dashboard.py"], ["-m dashboard"]],
-                snapshot,
-            )
-            if dash_pids and dash_fail < args.fail_threshold:
-                _log(f"dashboard unhealthy (fail {dash_fail}/{args.fail_threshold}) but process exists")
-            elif not args.no_restart and _can_restart(state, "dashboard"):
-                if dash_pids:
-                    _terminate_pids(dash_pids)
-                if _start_process("dashboard", [sys.executable, "-m", "dashboard"]):
-                    _record_restart(state, "dashboard")
-                    failures["dashboard"] = 0
-
         # spark pulse -- unified startup via service_control
         manage_pulse = _restart_allowed("pulse", plugin_only_mode) and not _env_disabled("pulse")
         pulse_ok = _http_ok(PULSE_DOCS_URL, timeout=2.0) and _http_ok(PULSE_UI_URL, timeout=2.0)
@@ -578,7 +584,7 @@ def main() -> None:
         if manage_pulse and (not pulse_ok):
             # Check PID file first (covers external pulse started by service_control)
             try:
-                from lib.service_control import _read_pid, _pid_alive, _get_pulse_command
+                from lib.service_control import _get_pulse_command, _pid_alive, _read_pid
                 pulse_pid_from_file = _read_pid("pulse")
                 pid_file_alive = _pid_alive(pulse_pid_from_file)
             except Exception:
@@ -608,31 +614,6 @@ def main() -> None:
                 if pulse_cmd and _start_process("pulse", pulse_cmd, cwd=SPARK_PULSE_DIR):
                     _record_restart(state, "pulse")
                     failures["pulse"] = 0
-
-        # meta-ralph dashboard
-        manage_meta = _restart_allowed("meta_ralph", plugin_only_mode) and not _env_disabled("meta_ralph")
-        meta_ok = _http_ok(META_RALPH_HEALTH_URL)
-        meta_fail = _bump_fail("meta_ralph", meta_ok or not manage_meta)
-        if manage_meta and (not meta_ok):
-            meta_pids = _find_pids_by_keywords(["meta_ralph_dashboard.py"], snapshot)
-            if meta_pids and meta_fail < args.fail_threshold:
-                _log(f"meta_ralph unhealthy (fail {meta_fail}/{args.fail_threshold}) but process exists")
-            elif not args.no_restart and _can_restart(state, "meta_ralph"):
-                if meta_pids:
-                    _terminate_pids(meta_pids)
-                if _start_process("meta_ralph", [sys.executable, str(SPARK_DIR / "meta_ralph_dashboard.py")]):
-                    _record_restart(state, "meta_ralph")
-                    failures["meta_ralph"] = 0
-        else:
-            # Keep the surface single-instance even when healthy (multiple concurrent dashboards cause
-            # confusing state and can thrash CPU/memory).
-            meta_pids = _find_pids_by_keywords(["meta_ralph_dashboard.py"], snapshot)
-            if len(meta_pids) > 1 and not args.no_restart:
-                keep = meta_pids[0]
-                extras = [p for p in meta_pids[1:] if p != keep]
-                if extras:
-                    _terminate_pids(extras)
-                    _log(f"meta_ralph multiple instances detected; terminated extras: {extras}")
 
         # bridge_worker
         manage_bridge = _restart_allowed("bridge_worker", plugin_only_mode) and not _env_disabled("bridge_worker")

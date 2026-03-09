@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .diagnostics import log_debug
-
 # ============= Authority Levels =============
 
 class AuthorityLevel:
@@ -35,12 +33,13 @@ class AuthorityLevel:
     BLOCK = "block"         # EIDOS blocks action (already exists)
 
 # Score thresholds for authority assignment
-# NOTE threshold lowered 0.50→0.42 to let useful pipeline insights pass more
-# consistently. Noisy primitives are blocked by _is_primitive_noise() instead.
+# NOTE threshold tuned via scoring benchmark (2026-02-22): 0.42→0.48 cuts noise
+# from 36%→23% with zero recall loss on 50-case ground truth.
+# Noisy primitives are also blocked by _is_primitive_noise().
 AUTHORITY_THRESHOLDS = {
     AuthorityLevel.BLOCK: 0.95,     # Only proven critical safety issues
     AuthorityLevel.WARNING: 0.80,   # High confidence + proven failure history
-    AuthorityLevel.NOTE: 0.42,      # Moderate confidence + relevant
+    AuthorityLevel.NOTE: 0.48,      # Moderate confidence + relevant (was 0.42)
     AuthorityLevel.WHISPER: 0.30,   # Low confidence or tangential
     # Below 0.30 → SILENT
 }
@@ -65,9 +64,40 @@ TOOL_COOLDOWN_S = 10
 # Don't repeat the same advice within N seconds
 ADVICE_REPEAT_COOLDOWN_S = 300  # 5 minutes
 
-# State-sourced shown-advice cooldown mirror (keeps suppression behavior aligned
-# between engine state and gate-layer checks).
-SHOWN_ADVICE_TTL_S = 600
+# Per-category cooldown scales. Keys are normalized lowercase category names.
+# Values are multipliers applied to shown/tool cooldown windows.
+CATEGORY_COOLDOWN_MULTIPLIERS: Dict[str, float] = {}
+
+# Source-aware TTL multipliers — adjust how long advice from each source
+# stays suppressed after being shown.  Lower = re-eligible sooner.
+# Evidence: shown_ttl was 69.4% of all suppressions (4194 ledger rows / 24h).
+# Baseline/bank/trigger have lower repeat-value than cognitive/eidos.
+SOURCE_TTL_MULTIPLIERS: Dict[str, float] = {
+    "baseline": 0.5,     # generic advice, low repeat value
+    "bank": 0.6,         # user memories, context-dependent
+    "trigger": 0.7,      # contextual rules, may need refresh
+    "mind": 0.75,        # cross-session, already filtered
+    "cognitive": 1.0,    # high quality distilled insights
+    "eidos": 1.0,        # pattern distillations
+    "semantic": 0.8,     # retrieval-based, context-dependent
+    "semantic-agentic": 0.8,
+    "default": 1.0,
+}
+
+# Per-tool cooldown multipliers — adjust tool suppression window by tool family.
+# Exploration tools change context rapidly; implementation tools are slower.
+# Evidence: tool_cooldown was 8.9% of suppressions (513 in 24h), hiding
+# advice bursts during rapid Read/Grep exploration sequences.
+TOOL_COOLDOWN_MULTIPLIERS: Dict[str, float] = {
+    "Read": 0.5,         # fast context change during exploration
+    "Grep": 0.5,
+    "Glob": 0.5,
+    "Task": 0.6,
+    "Bash": 0.7,
+    "Edit": 1.2,         # slower context change during implementation
+    "Write": 1.2,
+    "default": 1.0,
+}
 
 # Whether WHISPER-level advice should be emitted at all.
 # Default: off (whispers are high-noise in real operations).
@@ -128,11 +158,85 @@ def _clamp_float(value: Any, default: float, min_value: float, max_value: float)
     return max(min_value, min(max_value, parsed))
 
 
+def _normalize_category_name(category: Any) -> str:
+    return str(category or "").strip().lower()
+
+
+def _parse_category_cooldowns(raw: Any) -> Tuple[Dict[str, float], List[str]]:
+    parsed: Dict[str, float] = {}
+    warnings: List[str] = []
+    if not isinstance(raw, dict):
+        return parsed, ["invalid_category_cooldown_multipliers"]
+    for key, value in raw.items():
+        category = _normalize_category_name(key)
+        if not category:
+            continue
+        try:
+            parsed[category] = max(0.1, min(10.0, float(value)))
+        except Exception:
+            warnings.append(f"invalid_category_cooldown_multiplier:{category}")
+    return parsed, warnings
+
+
+def _cooldown_scale_for_category(category: str) -> float:
+    cat = _normalize_category_name(category)
+    if cat and cat in CATEGORY_COOLDOWN_MULTIPLIERS:
+        return float(CATEGORY_COOLDOWN_MULTIPLIERS[cat])
+    for fallback in ("default", "*"):
+        if fallback in CATEGORY_COOLDOWN_MULTIPLIERS:
+            return float(CATEGORY_COOLDOWN_MULTIPLIERS[fallback])
+    return 1.0
+
+
+def _source_ttl_scale(source: str) -> float:
+    """Return TTL multiplier for a given advisory source."""
+    src = str(source or "").strip().lower()
+    if src and src in SOURCE_TTL_MULTIPLIERS:
+        return float(SOURCE_TTL_MULTIPLIERS[src])
+    for fallback in ("default", "*"):
+        if fallback in SOURCE_TTL_MULTIPLIERS:
+            return float(SOURCE_TTL_MULTIPLIERS[fallback])
+    return 1.0
+
+
+def _tool_cooldown_scale(tool_name: str) -> float:
+    """Return cooldown multiplier for a given tool family."""
+    tool = str(tool_name or "").strip()
+    if tool and tool in TOOL_COOLDOWN_MULTIPLIERS:
+        return float(TOOL_COOLDOWN_MULTIPLIERS[tool])
+    for fallback in ("default", "*"):
+        if fallback in TOOL_COOLDOWN_MULTIPLIERS:
+            return float(TOOL_COOLDOWN_MULTIPLIERS[fallback])
+    return 1.0
+
+
+def _shown_ttl_for_advice(category: str, source: str = "") -> Tuple[int, float]:
+    """Compute shown-TTL for an advice item using category + source multipliers.
+
+    Returns (effective_ttl_seconds, combined_scale).
+    """
+    cat_scale = _cooldown_scale_for_category(category)
+    src_scale = _source_ttl_scale(source)
+    combined = cat_scale * src_scale
+    base_ttl = int(ADVICE_REPEAT_COOLDOWN_S)
+    try:
+        from .advisory_state import get_shown_advice_ttl_s
+
+        base_ttl = int(get_shown_advice_ttl_s())
+    except Exception:
+        pass
+    ttl = max(5, int(round(base_ttl * combined)))
+    return ttl, combined
+
+
 def apply_gate_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
     """Apply advisory gate runtime tuneables."""
     global MAX_EMIT_PER_CALL
     global TOOL_COOLDOWN_S
     global ADVICE_REPEAT_COOLDOWN_S
+    global CATEGORY_COOLDOWN_MULTIPLIERS
+    global SOURCE_TTL_MULTIPLIERS
+    global TOOL_COOLDOWN_MULTIPLIERS
     global EMIT_WHISPERS
 
     applied: List[str] = []
@@ -162,6 +266,33 @@ def apply_gate_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
             applied.append("advice_repeat_cooldown_s")
         except Exception:
             warnings.append("invalid_advice_repeat_cooldown_s")
+
+    if "category_cooldown_multipliers" in cfg:
+        parsed, parse_warnings = _parse_category_cooldowns(cfg.get("category_cooldown_multipliers"))
+        CATEGORY_COOLDOWN_MULTIPLIERS = parsed
+        applied.append("category_cooldown_multipliers")
+        warnings.extend(parse_warnings)
+
+    if "source_ttl_multipliers" in cfg:
+        parsed, parse_warnings = _parse_category_cooldowns(cfg.get("source_ttl_multipliers"))
+        SOURCE_TTL_MULTIPLIERS.update(parsed)
+        applied.append("source_ttl_multipliers")
+        warnings.extend(parse_warnings)
+
+    if "tool_cooldown_multipliers" in cfg:
+        raw_tool = cfg.get("tool_cooldown_multipliers")
+        if isinstance(raw_tool, dict):
+            for key, value in raw_tool.items():
+                tool_key = str(key or "").strip()
+                if not tool_key:
+                    continue
+                try:
+                    TOOL_COOLDOWN_MULTIPLIERS[tool_key] = max(0.1, min(10.0, float(value)))
+                except Exception:
+                    warnings.append(f"invalid_tool_cooldown_multiplier:{tool_key}")
+            applied.append("tool_cooldown_multipliers")
+        else:
+            warnings.append("invalid_tool_cooldown_multipliers")
 
     if "emit_whispers" in cfg:
         raw_emit = cfg.get("emit_whispers")
@@ -217,14 +348,45 @@ def apply_gate_config(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
     AUTHORITY_THRESHOLDS[AuthorityLevel.NOTE] = note_threshold
     AUTHORITY_THRESHOLDS[AuthorityLevel.WHISPER] = whisper_threshold
 
+    # Keep advisory_state TTL in sync with gate tuneables.
+    # Explicit shown_advice_ttl_s wins; otherwise repeat cooldown acts as alias.
+    state_cfg: Dict[str, Any] = {}
+    if "shown_advice_ttl_s" in cfg:
+        state_cfg["shown_advice_ttl_s"] = cfg.get("shown_advice_ttl_s")
+    elif "advice_repeat_cooldown_s" in cfg:
+        state_cfg["advice_repeat_cooldown_s"] = cfg.get("advice_repeat_cooldown_s")
+    if state_cfg:
+        try:
+            from .advisory_state import apply_state_gate_config
+
+            state_result = apply_state_gate_config(state_cfg)
+            applied.extend(
+                key for key in list(state_result.get("applied") or [])
+                if key not in applied
+            )
+            warnings.extend(list(state_result.get("warnings") or []))
+        except Exception:
+            warnings.append("state_gate_config_sync_failed")
+
     return {"applied": applied, "warnings": warnings}
 
 
 def get_gate_config() -> Dict[str, Any]:
+    shown_ttl = int(ADVICE_REPEAT_COOLDOWN_S)
+    try:
+        from .advisory_state import get_shown_advice_ttl_s
+
+        shown_ttl = int(get_shown_advice_ttl_s())
+    except Exception:
+        pass
     return {
         "max_emit_per_call": int(MAX_EMIT_PER_CALL),
         "tool_cooldown_s": int(TOOL_COOLDOWN_S),
         "advice_repeat_cooldown_s": int(ADVICE_REPEAT_COOLDOWN_S),
+        "shown_advice_ttl_s": int(shown_ttl),
+        "category_cooldown_multipliers": dict(CATEGORY_COOLDOWN_MULTIPLIERS),
+        "source_ttl_multipliers": dict(SOURCE_TTL_MULTIPLIERS),
+        "tool_cooldown_multipliers": dict(TOOL_COOLDOWN_MULTIPLIERS),
         "emit_whispers": bool(EMIT_WHISPERS),
         "warning_threshold": float(AUTHORITY_THRESHOLDS.get(AuthorityLevel.WARNING, 0.8)),
         "note_threshold": float(AUTHORITY_THRESHOLDS.get(AuthorityLevel.NOTE, 0.5)),
@@ -237,17 +399,9 @@ def get_tool_cooldown_s() -> int:
 
 
 def _load_gate_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    from .config_authority import resolve_section
     tuneables = path or (Path.home() / ".spark" / "tuneables.json")
-    if not tuneables.exists():
-        return {}
-    try:
-        data = json.loads(tuneables.read_text(encoding="utf-8-sig"))
-    except Exception:
-        try:
-            data = json.loads(tuneables.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    cfg = data.get("advisory_gate") or {}
+    cfg = resolve_section("advisory_gate", runtime_path=tuneables).data
     return cfg if isinstance(cfg, dict) else {}
 
 
@@ -333,6 +487,7 @@ def evaluate(
     state,  # SessionState
     tool_name: str,
     tool_input: Optional[dict] = None,
+    recent_global_emissions: Optional[Dict[str, float]] = None,
 ) -> GateResult:
     """
     Evaluate all advice items through the gate.
@@ -342,12 +497,13 @@ def evaluate(
         state: SessionState from advisory_state
         tool_name: Current tool being invoked
         tool_input: Tool input dict
+        recent_global_emissions: Dict of {advice_id: age_s} for recently emitted
+            advice IDs (from global dedupe log). If present, gate absorbs
+            advice_id dedupe so post-gate only needs text_sig dedupe.
 
     Returns:
         GateResult with decisions on what to emit
     """
-    from .advisory_state import is_tool_suppressed, had_recent_read
-
     decisions = []
     phase = state.task_phase if state else "implementation"
 
@@ -362,11 +518,29 @@ def evaluate(
             tool_input,
             phase,
             agreement_meta=(agreement.get(aid) if aid else None),
+            recent_global_emissions=recent_global_emissions,
         )
         decisions.append(decision)
 
     # Sort by adjusted score descending
     decisions.sort(key=lambda d: d.adjusted_score, reverse=True)
+
+    # Dynamic emission budget: increase when high-authority items are present
+    # or confidence spread justifies more emissions.
+    # Evidence: budget_exhausted was 8.1% of suppressions (466 in 24h).
+    effective_budget = int(MAX_EMIT_PER_CALL)
+    emit_eligible = [d for d in decisions if d.emit]
+    has_warning = any(d.authority == AuthorityLevel.WARNING for d in emit_eligible)
+    if has_warning:
+        effective_budget += 1
+    if (
+        len(emit_eligible) >= 2
+        and emit_eligible[0].adjusted_score >= 0.75
+        and emit_eligible[1].adjusted_score >= 0.60
+    ):
+        effective_budget += 1
+    # Hard cap: never exceed base + 2
+    effective_budget = min(effective_budget, MAX_EMIT_PER_CALL + 2)
 
     # Apply emission budget
     emitted = []
@@ -378,9 +552,9 @@ def evaluate(
             suppressed.append(d)
             continue
 
-        if emit_count >= MAX_EMIT_PER_CALL:
+        if emit_count >= effective_budget:
             d.emit = False
-            d.reason = f"budget exhausted ({MAX_EMIT_PER_CALL} max)"
+            d.reason = f"budget exhausted ({effective_budget} effective, {MAX_EMIT_PER_CALL} base)"
             suppressed.append(d)
             continue
 
@@ -413,9 +587,10 @@ def _evaluate_single(
     phase: str,
     *,
     agreement_meta: Optional[Dict[str, Any]] = None,
+    recent_global_emissions: Optional[Dict[str, float]] = None,
 ) -> GateDecision:
     """Evaluate a single advice item through all gate filters."""
-    from .advisory_state import is_tool_suppressed, had_recent_read
+    from .advisory_state import is_tool_suppressed
 
     advice_id = getattr(advice, "advice_id", "") or ""
     text = getattr(advice, "text", "") or ""
@@ -429,30 +604,36 @@ def _evaluate_single(
     # so the 0.15 floor reflects that quality is pre-validated (0.30 * 0.50 quality default).
     base_score = 0.45 * min(1.0, context_match) + 0.25 * min(1.0, confidence) + 0.15
 
+    # Infer category early: it drives category-aware cooldown windows.
+    category = _infer_category(insight_key, source)
+    shown_ttl_s, cooldown_scale = _shown_ttl_for_advice(category, source)
+
     # ---- Filter 1: Already shown recently? (TTL-based) ----
-    from .advisory_state import SHOWN_ADVICE_TTL_S
     shown_ids = state.shown_advice_ids if state else {}
     shown_scope_key = _tool_phase_shown_key(advice_id, tool_name, phase)
     if isinstance(shown_ids, dict) and advice_id in shown_ids:
         shown_at = float(shown_ids.get(advice_id, 0.0) or 0.0)
-        if shown_at > 0 and (time.time() - shown_at) < SHOWN_ADVICE_TTL_S:
+        if shown_at > 0 and (time.time() - shown_at) < shown_ttl_s:
             return GateDecision(
                 advice_id=advice_id,
                 authority=AuthorityLevel.SILENT,
                 emit=False,
-                reason=f"shown {int(time.time() - shown_at)}s ago (TTL {SHOWN_ADVICE_TTL_S}s)",
+                reason=(
+                    f"shown {int(time.time() - shown_at)}s ago "
+                    f"(TTL {shown_ttl_s}s, category={category})"
+                ),
                 adjusted_score=0.0,
                 original_score=base_score,
             )
     if shown_scope_key and isinstance(shown_ids, dict) and shown_scope_key in shown_ids:
         shown_at = float(shown_ids.get(shown_scope_key, 0.0) or 0.0)
-        if shown_at > 0 and (time.time() - shown_at) < SHOWN_ADVICE_TTL_S:
+        if shown_at > 0 and (time.time() - shown_at) < shown_ttl_s:
             return GateDecision(
                 advice_id=advice_id,
                 authority=AuthorityLevel.SILENT,
                 emit=False,
                 reason=f"shown for {str(tool_name or '?').strip()}/{str(phase or '?')} "
-                f"recently ({int(time.time() - shown_at)}s ago)",
+                f"recently ({int(time.time() - shown_at)}s ago, TTL {shown_ttl_s}s, category={category})",
                 adjusted_score=0.0,
                 original_score=base_score,
             )
@@ -468,15 +649,39 @@ def _evaluate_single(
         )
 
     # ---- Filter 2: Tool suppressed? ----
-    if state and is_tool_suppressed(state, tool_name):
+    # Combine category-based and tool-family-based cooldown scales.
+    tool_scale = _tool_cooldown_scale(tool_name)
+    effective_cooldown_scale = cooldown_scale * tool_scale
+    if state and is_tool_suppressed(state, tool_name, cooldown_scale=effective_cooldown_scale):
+        cooldown_note = (
+            f" (category={category}, cat_scale={cooldown_scale:.2f},"
+            f" tool_scale={tool_scale:.2f}, effective={effective_cooldown_scale:.2f})"
+            if abs(effective_cooldown_scale - 1.0) > 1e-9
+            else ""
+        )
         return GateDecision(
             advice_id=advice_id,
             authority=AuthorityLevel.SILENT,
             emit=False,
-            reason=f"tool {tool_name} on cooldown",
+            reason=f"tool {tool_name} on cooldown{cooldown_note}",
             adjusted_score=0.0,
             original_score=base_score,
         )
+
+    # ---- Filter 2b: Global dedupe (advice_id) — absorbed from post-gate ----
+    # Previously ran as a separate pass after the gate. Now checked per-item
+    # inside the gate, so post-gate only needs text_sig dedupe.
+    if recent_global_emissions and advice_id:
+        age_s = recent_global_emissions.get(advice_id)
+        if age_s is not None:
+            return GateDecision(
+                advice_id=advice_id,
+                authority=AuthorityLevel.SILENT,
+                emit=False,
+                reason=f"global_dedupe: advice_id emitted {age_s:.0f}s ago",
+                adjusted_score=0.0,
+                original_score=base_score,
+            )
 
     # ---- Filter 3: Obvious-from-context suppression ----
     suppressed, suppression_reason = _check_obvious_suppression(
@@ -494,8 +699,6 @@ def _evaluate_single(
 
     # ---- Score Adjustment: Phase relevance ----
     phase_boosts = PHASE_RELEVANCE.get(phase, {})
-    # Infer category from insight_key or source
-    category = _infer_category(insight_key, source)
     phase_multiplier = phase_boosts.get(category, 1.0)
     adjusted_score = base_score * phase_multiplier
 
@@ -696,12 +899,19 @@ def _is_primitive_noise(text: str) -> bool:
         return True
     # Pure tool-name / telemetry patterns
     _NOISE_PATTERNS = [
-        r"^(?:bash|edit|read|write|task|tool)\s*→?\s*(?:bash|edit|read|write|task|tool)$",
+        r"^(?:bash|edit|read|write|task|tool)\s*→?\s*(?:bash|edit|read|write|task|tool)(?:\s*→?\s*(?:bash|edit|read|write|task|tool))*$",
         r"^\d+\s*(?:calls?|invocations?|runs?|times?)\b",
         r"^(?:okay|ok|got it|sure|yes|no|fine|done|thanks)\.?$",
         r"^(?:success|error|failure)\s*(?:rate|count|ratio)\b",
         r"\btool[_\s-]*\d+[_\s-]*error\b",
         r"^for\s+\w+\s+tasks?,?\s*use\s+standard\s+approach",
+        r"^cycle\s+summary:",
+        # Timing observation noise: "took 4.2s", "operation took 350ms"
+        r"\btook\s+\d[\d.]*\s*(?:ms|s|sec|second|minute)",
+        r"^(?:total\s+)?(?:operation|execution|processing|run)\s+t(?:ime|ook)",
+        # Generic platitudes with no actionable specifics
+        r"^always\s+consider\s+the\s+trade",
+        r"^(?:it'?s?\s+)?(?:important|essential|crucial|key|critical)\s+to\s+(?:always\s+)?(?:consider|remember|keep)\b",
     ]
     for pat in _NOISE_PATTERNS:
         if re.search(pat, tl):

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Service control helpers for Spark daemons (sparkd, bridge_worker, dashboard, pulse, watchdog)."""
+# ruff: noqa: S603,S607
+"""Service control helpers for Spark daemons (mind, sparkd, bridge_worker, pulse, watchdog)."""
 
 from __future__ import annotations
 
@@ -17,10 +18,7 @@ from urllib import request
 from lib.diagnostics import _rotate_log_file, _LOG_MAX_BYTES, _LOG_BACKUPS
 
 from lib.ports import (
-    DASHBOARD_STATUS_URL,
-    DASHBOARD_URL,
-    META_RALPH_HEALTH_URL,
-    META_RALPH_URL,
+    MIND_HEALTH_URL,
     PULSE_DOCS_URL,
     PULSE_UI_URL,
     PULSE_URL,
@@ -300,11 +298,14 @@ def _scheduler_heartbeat_age() -> Optional[float]:
         return None
 
 
-def _load_repo_env(path: Path = REPO_ENV_FILE) -> dict[str, str]:
+def _load_repo_env(path: Path | None = None) -> dict[str, str]:
     """Load simple KEY=VALUE pairs from repo .env file.
 
     This avoids requiring python-dotenv for daemon startup paths.
     """
+    if path is None:
+        path = REPO_ENV_FILE
+
     if not path.exists():
         return {}
     out: dict[str, str] = {}
@@ -377,14 +378,12 @@ def _start_process(name: str, args: list[str], cwd: Optional[Path] = None) -> Op
 
 
 def _is_service_ready(name: str, bridge_stale_s: int = 90) -> bool:
+    if name == "mind":
+        return _http_ok(MIND_HEALTH_URL)
     if name == "sparkd":
         return _http_ok(SPARKD_HEALTH_URL)
-    if name == "dashboard":
-        return _http_ok(DASHBOARD_STATUS_URL)
     if name == "pulse":
         return _pulse_ok()
-    if name == "meta_ralph":
-        return _http_ok(META_RALPH_HEALTH_URL)
     if name == "bridge_worker":
         hb_age = _bridge_heartbeat_age()
         return hb_age is not None and hb_age <= bridge_stale_s
@@ -461,6 +460,7 @@ def _service_cmds(
     bridge_query: Optional[str] = None,
     watchdog_interval: int = 60,
     include_pulse: bool = True,
+    include_mind: bool = True,
 ) -> dict[str, Optional[list[str]]]:
     cmds = {
         "sparkd": [sys.executable, "-m", "sparkd"],
@@ -471,8 +471,6 @@ def _service_cmds(
             "--interval",
             str(bridge_interval),
         ],
-        "dashboard": [sys.executable, "-m", "dashboard"],
-        "meta_ralph": [sys.executable, str(ROOT_DIR / "meta_ralph_dashboard.py")],
         "scheduler": [sys.executable, str(ROOT_DIR / "spark_scheduler.py")],
         "watchdog": [
             sys.executable,
@@ -482,6 +480,8 @@ def _service_cmds(
             str(watchdog_interval),
         ],
     }
+    if include_mind:
+        cmds["mind"] = [sys.executable, str(ROOT_DIR / "mind_server.py")]
     if include_pulse:
         try:
             cmds["pulse"] = _get_pulse_command()
@@ -493,53 +493,44 @@ def _service_cmds(
 
 
 def service_status(bridge_stale_s: int = 90, include_pulse_probe: bool = True) -> dict[str, dict]:
+    mind_ok = _http_ok(MIND_HEALTH_URL)
     sparkd_ok = _http_ok(SPARKD_HEALTH_URL)
-    dash_ok = _http_ok(DASHBOARD_STATUS_URL)
     pulse_ok = _pulse_ok() if include_pulse_probe else False
-    meta_ok = _http_ok(META_RALPH_HEALTH_URL)
     hb_age = _bridge_heartbeat_age()
 
     sched_hb_age = _scheduler_heartbeat_age()
 
+    mind_pid = _read_pid("mind")
     sparkd_pid = _read_pid("sparkd")
-    dash_pid = _read_pid("dashboard")
     pulse_pid = _read_pid("pulse")
-    meta_pid = _read_pid("meta_ralph")
     bridge_pid = _read_pid("bridge_worker")
     scheduler_pid = _read_pid("scheduler")
     watchdog_pid = _read_pid("watchdog")
 
     snapshot = _process_snapshot()
+    mind_keys = [["mind_server.py"], ["lite_tier"], ["mind.serve"]]
     sparkd_keys = [["-m sparkd"], ["sparkd.py"]]
-    dash_keys = [["-m dashboard"], ["dashboard.py"]]
     pulse_keys = _pulse_process_patterns()
-    meta_keys = [["meta_ralph_dashboard.py"]]
     bridge_keys = [["-m bridge_worker"], ["bridge_worker.py"]]
     scheduler_keys = [["spark_scheduler.py"]]
     watchdog_keys = [["-m spark_watchdog"], ["spark_watchdog.py"], ["scripts/watchdog.py"]]
 
+    mind_running = (
+        mind_ok
+        or _pid_matches(mind_pid, mind_keys, snapshot)
+        or _any_process_matches(mind_keys, snapshot)
+        or _pid_alive_fallback(mind_pid, snapshot)
+    )
     sparkd_running = (
         sparkd_ok
         or _pid_matches(sparkd_pid, sparkd_keys, snapshot)
         or _any_process_matches(sparkd_keys, snapshot)
         or _pid_alive_fallback(sparkd_pid, snapshot)
     )
-    dash_running = (
-        dash_ok
-        or _pid_matches(dash_pid, dash_keys, snapshot)
-        or _any_process_matches(dash_keys, snapshot)
-        or _pid_alive_fallback(dash_pid, snapshot)
-    )
     pulse_running = (
         pulse_ok
         or _pid_matches(pulse_pid, pulse_keys, snapshot)
         or _any_process_matches(pulse_keys, snapshot)
-    )
-    meta_running = (
-        meta_ok
-        or _pid_matches(meta_pid, meta_keys, snapshot)
-        or _any_process_matches(meta_keys, snapshot)
-        or _pid_alive_fallback(meta_pid, snapshot)
     )
     bridge_process_running = (
         _pid_matches(bridge_pid, bridge_keys, snapshot)
@@ -563,25 +554,20 @@ def service_status(bridge_stale_s: int = 90, include_pulse_probe: bool = True) -
     )
 
     return {
+        "mind": {
+            "running": mind_running,
+            "healthy": mind_ok,
+            "pid": mind_pid,
+        },
         "sparkd": {
             "running": sparkd_running,
             "healthy": sparkd_ok,
             "pid": sparkd_pid,
         },
-        "dashboard": {
-            "running": dash_running,
-            "healthy": dash_ok,
-            "pid": dash_pid,
-        },
         "pulse": {
             "running": pulse_running,
             "healthy": pulse_ok,
             "pid": pulse_pid,
-        },
-        "meta_ralph": {
-            "running": meta_running,
-            "healthy": meta_ok,
-            "pid": meta_pid,
         },
         "bridge_worker": {
             "running": bridge_running,
@@ -611,9 +597,8 @@ def start_services(
     bridge_interval: int = 30,
     bridge_query: Optional[str] = None,
     watchdog_interval: int = 60,
-    include_dashboard: bool = True,
+    include_mind: bool = True,
     include_pulse: bool = True,
-    include_meta_ralph: bool = True,
     include_watchdog: bool = True,
     bridge_stale_s: int = 90,
 ) -> dict[str, str]:
@@ -621,18 +606,17 @@ def start_services(
         bridge_interval=bridge_interval,
         bridge_query=bridge_query,
         watchdog_interval=watchdog_interval,
+        include_mind=include_mind,
         include_pulse=include_pulse,
     )
     statuses = service_status(bridge_stale_s=bridge_stale_s)
     results: dict[str, str] = {}
 
-    order = ["sparkd", "bridge_worker", "scheduler", "dashboard", "pulse", "meta_ralph", "watchdog"]
-    if not include_dashboard:
-        order.remove("dashboard")
+    order = ["mind", "sparkd", "bridge_worker", "scheduler", "pulse", "watchdog"]
+    if not include_mind:
+        order.remove("mind")
     if not include_pulse:
         order.remove("pulse")
-    if not include_meta_ralph:
-        order.remove("meta_ralph")
     if not include_watchdog:
         order.remove("watchdog")
 
@@ -667,9 +651,8 @@ def ensure_services(
     bridge_interval: int = 30,
     bridge_query: Optional[str] = None,
     watchdog_interval: int = 60,
-    include_dashboard: bool = True,
+    include_mind: bool = True,
     include_pulse: bool = True,
-    include_meta_ralph: bool = True,
     include_watchdog: bool = True,
     bridge_stale_s: int = 90,
 ) -> dict[str, str]:
@@ -677,9 +660,8 @@ def ensure_services(
         bridge_interval=bridge_interval,
         bridge_query=bridge_query,
         watchdog_interval=watchdog_interval,
-        include_dashboard=include_dashboard,
+        include_mind=include_mind,
         include_pulse=include_pulse,
-        include_meta_ralph=include_meta_ralph,
         include_watchdog=include_watchdog,
         bridge_stale_s=bridge_stale_s,
     )
@@ -687,15 +669,14 @@ def ensure_services(
 
 def stop_services() -> dict[str, str]:
     results: dict[str, str] = {}
-    for name in ["watchdog", "meta_ralph", "pulse", "dashboard", "scheduler", "bridge_worker", "sparkd"]:
+    for name in ["watchdog", "pulse", "scheduler", "bridge_worker", "sparkd", "mind"]:
         pid = _read_pid(name)
         patterns = {
+            "mind": [["mind_server.py"], ["lite_tier"], ["mind.serve"]],
             "sparkd": [["-m sparkd"], ["sparkd.py"]],
             "bridge_worker": [["-m bridge_worker"], ["bridge_worker.py"]],
             "scheduler": [["spark_scheduler.py"]],
-            "dashboard": [["-m dashboard"], ["dashboard.py"]],
             "pulse": _pulse_process_patterns(),
-            "meta_ralph": [["meta_ralph_dashboard.py"]],
             "watchdog": [["-m spark_watchdog"], ["spark_watchdog.py"], ["scripts/watchdog.py"]],
         }.get(name, [])
 
@@ -755,28 +736,23 @@ def stop_services() -> dict[str, str]:
 def format_status_lines(status: dict[str, dict], bridge_stale_s: int = 90) -> list[str]:
     lines: list[str] = []
     sparkd = status.get("sparkd", {})
-    dash = status.get("dashboard", {})
     pulse = status.get("pulse", {})
-    meta = status.get("meta_ralph", {})
     bridge = status.get("bridge_worker", {})
     scheduler = status.get("scheduler", {})
     watchdog = status.get("watchdog", {})
 
+    mind = status.get("mind", {})
+    lines.append(
+        f"[spark] mind: {'RUNNING' if mind.get('running') else 'STOPPED'}"
+        + (" (healthy)" if mind.get("healthy") else "")
+    )
     lines.append(
         f"[spark] sparkd: {'RUNNING' if sparkd.get('running') else 'STOPPED'}"
         + (" (healthy)" if sparkd.get("healthy") else "")
     )
     lines.append(
-        f"[spark] dashboard: {'RUNNING' if dash.get('running') else 'STOPPED'}"
-        + (" (healthy)" if dash.get("healthy") else "")
-    )
-    lines.append(
         f"[spark] pulse: {'RUNNING' if pulse.get('running') else 'STOPPED'}"
         + (" (healthy)" if pulse.get("healthy") else "")
-    )
-    lines.append(
-        f"[spark] meta_ralph: {'RUNNING' if meta.get('running') else 'STOPPED'}"
-        + (" (healthy)" if meta.get("healthy") else "")
     )
     hb_age = bridge.get("heartbeat_age_s")
     if hb_age is None:
@@ -806,7 +782,5 @@ def format_status_lines(status: dict[str, dict], bridge_stale_s: int = 90) -> li
         f"[spark] pulse_dir: {SPARK_PULSE_DIR}"
         + ("" if (SPARK_PULSE_DIR / "app.py").exists() else " (app.py missing)")
     )
-    lines.append(f"Dashboard: {DASHBOARD_URL}")
     lines.append(f"Spark Pulse: {PULSE_URL}")
-    lines.append(f"Meta-Ralph: {META_RALPH_URL}")
     return lines
